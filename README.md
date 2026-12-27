@@ -1,0 +1,300 @@
+# Agent2JEPA — Qwen4-35B-A3B 视觉 + 工具调用的 LIBERO 机器人操作智能体
+
+本目录实现了一套**零训练策略**的机器人操作智能体：用本地/远程映射的多模态大模型 `qwen4-35b-a3b`（via Strata 服务）看 LIBERO/MuJoCo 场景图像，通过 reasoning + JSON tool call 输出机器人操作，由工具层执行底层 7-DoF OSC_POSE 控制。
+
+- ✅ 已实现：单任务评测、40 任务批量评测、交互式 OpenCV Live Demo（含完整推理轨迹日志）
+- ✅ 已实现：多分辨率/放大裁剪图、桌面高度自适应、碗沿/盘子/高处/容器等抓取放置技能
+- ✅ 当前已验证覆盖：**27 / 40 个 LIBERO 任务**（详见[评测结果](#评测结果)）
+- ⚠️ 尚未支持：开/关抽屉、微波炉门、旋转炉灶旋钮等非抓取交互；`libero_10` 长程任务大部分未通过
+
+---
+
+## 1. 环境要求
+
+- Python：建议使用一个已安装 `robosuite 1.4.1`、`mujoco 3.3.7`、`torch`、`PIL`、`requests`、`opencv` 的 conda 环境（本文示例用 `PY=python` 表示对应解释器）
+- LIBERO 源码：本地需准备 `LIBERO-master`（脚本会自动在 `LIBERO_HOME`、项目父目录、`~/robot/LIBERO-master` 中查找，并设置 `LIBERO_CONFIG_PATH`、`PYTHONPATH`；macOS 自动使用 `MUJOCO_GL=glfw`）
+- 大模型服务：任意 OpenAI 兼容的 VLM 接口，默认 `http://127.0.0.1:8080`，模型 `qwen4-35b-a3b`
+  - 通过命令行参数 `--api-base` / `--api-key` / `--model` 配置，或用环境变量：`STRATA_API_BASE` / `STRATA_API_KEY` / `STRATA_MODEL`
+  - 请勿把真实 API Key 提交到仓库，通过环境变量或命令行参数在本地传入
+
+> 说明：模型可以部署在任意 OpenAI 兼容服务端（如 Strata）并通过 `--api-base` 指向本地端口/转发端口。若使用 Strata 且启用了视觉，注意其已知能力上报 bug：`/health` 和 `/v1/models` 可能仍报 `images:false` / `input_modalities:["text"]`，但实际图片请求可以正常工作；不要只依赖 `/v1/models` 字段判断。
+
+---
+
+## 2. 目录结构
+
+```text
+agent2jepa/
+├── README.md                  # 本文档
+├── requirements.txt           # Python 依赖
+├── vlm_libero_agent.py        # 核心：LIBERO VLM + tool agent（评测/调试入口）
+├── eval_vlm_batch.py          # 批量评测脚本（40 任务/子集，自动汇总）
+└── live_vlm_demo.py           # 交互式 OpenCV Live Demo + 轨迹日志
+```
+
+---
+
+## 3. 快速开始
+
+```bash
+cd <agent2jepa 项目目录>
+PY=python  # 换成安装了依赖的解释器
+$PY -m pip install -r requirements.txt
+export STRATA_API_BASE="http://127.0.0.1:8080"   # 模型服务地址
+export STRATA_API_KEY="<YOUR_API_KEY>"           # 如服务端需要鉴权
+
+# 1) 跑单个 LIBERO 任务（显示网格，画面 384）
+$PY vlm_libero_agent.py --suite libero_goal --task 8 --grid --res 384 --display 384
+
+# 2) 带标注物体放大图 ZOOM（适合 libero_object / libero_10 读标签）
+$PY vlm_libero_agent.py --suite libero_object --task 3 --grid --zoom --res 512 --display 512
+
+# 3) 批量评测（默认 8 个抽样任务；也可传入子集/全部 40 个）
+$PY eval_vlm_batch.py --out-dir runs_vlm_agent_vX --res 384 --display 384 --zoom --retries 0
+
+# 4) 交互式 Live Demo（OpenCV 窗口实时显示 + 轨迹日志）
+$PY live_vlm_demo.py --suite libero_goal --task 8 --res 384 --display 384
+```
+
+---
+
+## 4. 智能体工作流程
+
+### 4.1 场景与环境封装 `LiberoAgentEnv`
+
+- 使用 `libero.libero.envs.OffScreenRenderEnv` 创建任务环境，支持 4 个 suite：`libero_spatial`、`libero_object`、`libero_goal`、`libero_10`
+- 从 `suite.get_task_init_states(task_id)` 读取官方初始状态（`init_idx`，默认 0）
+- 相机渲染分辨率由 `--res` 控制（默认 256；实际评测常用 384 或 512）
+- **自动检测桌面高度 `table_z`**：
+  - `libero_object`（floor arena）：0.0
+  - `libero_spatial` / `libero_goal`：0.90（tabletop）
+  - `libero_10`：living room 0.42、kitchen 0.90、study 0.867 等，按 `<workspace>_table_offset` 自动识别
+- **步数预算**（与官方 LIBERO 设定对齐，spatial 适当放宽以适配高层工具延迟）：
+
+| Suite | 最大环境步数 |
+|---|---|
+| `libero_spatial` | 280 |
+| `libero_object` | 280 |
+| `libero_goal` | 300 |
+| `libero_10` | 520 |
+
+### 4.2 观测构造（每轮发给 VLM 的内容）
+
+每轮模型收到：
+
+1. **Image 1 = AGENTVIEW**：固定俯视桌面相机，竖直翻转校正为正向（`obs["agentview_image"][::-1]`），带像素坐标网格（主刻度 32px，细线 16px）
+2. **Image 2 = WRIST**：腕部相机，同样校正为正向，用于精确对准抓取点
+3. **Image 3 = ZOOM（可选，`--zoom`）**：对 AGENTVIEW 桌面区域 `(x 12%~94%, y 28%~74%)` 裁剪并放大到 768px；网格标签仍然是**原始 AGENTVIEW 坐标**，因此 ZOOM 像素可直接用于 `move_to`，主要用于读瓶罐/盒子标签
+4. **状态文本**：
+   - 任务指令（LIBERO `task.language`）
+   - 末端位置 eef `(x,y,z)` 与离桌高度
+   - 夹爪开合状态、开口毫米数、是否可能夹着东西
+   - 已用步数 / 预算
+   - 最近 10 步动作历史与结果
+   - 抓取偏移提示（碗沿抓取时物心相对夹爪的偏移）
+   - 特定任务的 `TASK HINT`（见 [6. 提示与标定](#6-提示与标定重要))
+
+### 4.3 模型决策与工具执行循环
+
+```text
+初始化环境 + init_state
+  └─ 循环 (最多 max_turns 轮, 默认 12~16)
+       1. 渲染/获取 AGENTVIEW + WRIST (+ZOOM)，生成状态文本
+       2. 调用 VLM（system prompt + 图 + 状态文本）
+          → 模型返回 reasoning_content + content(JSON tool call)
+       3. 解析 JSON tool call
+       4. 在 MuJoCo 环境中执行工具（高层 skill 内部循环 7-D 动作：
+          OSC_POSE 增量平移，20Hz，单步最大 0.05m；夹爪 ±1；不做手腕旋转）
+       5. 每一步检查 env.check_success()；成功或步数耗尽则结束
+       6. 把本轮动作/结果写入历史，进入下一轮
+```
+
+所有动作都是**无训练策略**：底层是脚本化运动控制（像素反投影 + 目标位置 OSC 闭环），高层决策全部来自 VLM。
+
+### 4.4 相机反投影与关键几何
+
+- 使用 MuJoCo `cam_xpos` / `cam_xmat` / `cam_fovy` 计算像素 ↔ 世界坐标（upright 图像约定）：
+  - `u = S/2 + (loc_x / depth) * f`
+  - `v = S/2 - (loc_y / depth) * f`
+  - 反投影：从像素射线与给定平面 `z = plane_z` 求交
+- 不同操作使用不同的投影平面：
+  - `move_to`：`move_plane_z + plane_cm`；`move_plane_z = table_z + offset`（object 0.07、libero_10 0.08、其他 0.04），用于补偿可见物体中心高于桌面的视差
+  - `pick`：WRIST 像素反投影到 `max(wrist_plane_z, table_z + height_cm/100)`，`wrist_plane_z = table_z + 0.03`
+  - `place`：AGENTVIEW 用 `table_z + surface_cm/100`，WRIST 用 `table_z + 0.03 + surface_cm/100`
+- **WRIST 方向**：相对 AGENTVIEW 旋转 180°，已在 system prompt 中明确说明（world +y 在 WRIST 中向左，+x 在 WRIST 中向上）
+
+---
+
+## 5. 工具列表（模型每轮输出一个 JSON 调用）
+
+| 工具 | 参数 | 作用 |
+|---|---|---|
+| `move_to` | `u,v, plane_cm?` | 移动到 AGENTVIEW 像素 `(u,v)`（按目标平面高度反投影）上方安全悬停高度；`plane_cm` 用于高处物体（如柜顶 23~26cm） |
+| `pick` | `u,v, rim="none"\|"left"\|"right", height_cm?` | 抓取技能：对准 WRIST 像素 → 可选 y 方向 ±5cm 碗沿偏移 → 下降到 `table_z+height_cm` → 闭合 18 步 → 抬起。抓取结果用闭合后开口 mm 数判断是否成功（`held = op_after_lift >= 2.2mm`） |
+| `place` | `u,v, image="wrist"\|"agentview", height_cm?, surface_cm?` | 放置技能：悬停目标上方（先垂直抬升再水平移动）→ 下降 → 松开 10 步 → 抬起。自动补偿碗沿抓取偏移。`surface_cm` 用于高处目标（柜顶 23、酒架 18、炉灶 2、篮子 8） |
+| `place_same` | `dx_cm?, dy_cm?, height_cm?` | 重复上一次 `place` 的目标位置（可加世界坐标偏移），用于把第 2/3 个物体放进同一篮子/炉灶，不需要重新点像素 |
+| `push` | `u1,v1,u2,v2,height_cm?` | 闭合夹爪沿 AGENTVIEW 两点直线低高度推动（注意：盘子后侧通常够不到，盘子建议直接 pick+place） |
+| `move` | `dx,dy,dz`（cm） | 世界坐标系相对移动（x：AGENTVIEW 向下，y：向右，z：向上） |
+| `descend` | `height_cm` | 移动到离桌绝对高度 |
+| `grip` | `action="close"\|"open"` | 手动开合夹爪 |
+| `wrist_align` | `u,v` | 将夹爪抓取点对准 WRIST 像素（较少用） |
+| `done` | — | 结束当前 episode |
+
+### 抓取/放置标定经验值
+
+| 物体/场景 | 推荐参数 |
+|---|---|
+| 宽碗（~10cm 直径） | `rim="right"`（或 left），`height_cm=5.0`（桌面）；高 2~4cm 时 7~9；柜顶碗 25 |
+| 盘子（薄平、~14cm） | `rim="right"`，`height_cm=1.5`；此时夹爪闭合开口 ~20mm、物心在夹爪正下方，**不加 ±5cm 偏移** |
+| 薄盒（cream cheese / butter） | `rim="none"`，`height_cm=1.0~1.5` |
+| 罐头 / moka pot | 罐头 `4~5`；moka pot `2` |
+| 挤压瓶/纸盒（ketchup、BBQ、salad dressing、milk、orange juice） | `height_cm=8~10` |
+| 红酒瓶 | `height_cm=4~5`（抓宽瓶身；8~10 抓颈会滑） |
+| 放入篮子 | 直接 `place(image="agentview", surface_cm=8, height_cm=8)` 点击篮子开口中心（无需先 move_to），或先 move_to 再 wrist place |
+| 放到炉灶上 | `place(image="agentview", surface_cm=2, height_cm=8)` 点击黑色炉盘中心 |
+| 放到柜顶 | `surface_cm=23`，`height_cm = 23 + 抓取高度 + 2`（碗 30、酒瓶 ~30） |
+| 放到酒架 | `surface_cm=18, height_cm≈25` |
+
+**抓取偏移判定**（`pick` 自动设置 `held_shift`）：
+- 碗沿（`rim=right/left` 且 `height_cm >= 3`）：物心在夹爪 -5cm（y 反向），`place` 时自动加回 +5cm
+- 盘子（`height_cm < 3` 且闭合开口 ≥15mm）：物心在夹爪正下方，偏移 0
+
+---
+
+## 6. 提示与标定（重要）
+
+### System prompt 关键规则
+
+`vlm_libero_agent.py` 的 `SYSTEM_PROMPT` 包含：
+- 相机坐标约定与像素提醒：`pick` / `place(image="wrist")` 必须用 WRIST 像素；`move_to` / `place(image="agentview")` 用 AGENTVIEW 像素
+- 抓取后先 `move_to` 再 `place`；篮子/炉灶可以直接 agentview place；放盘子优先先 move_to 再 wrist place
+- 抓取闭合后开口 ~1.5-1.8mm 表示空抓，≥2.2mm 表示抓住
+- 物体外观指南（ketchup 银盖白标、BBQ 橙棕盖黄红标、salad dressing 黑/墨绿盖白标、milk 红白纸盒、orange juice 橙子图案、butter 黄红盒、cream cheese 蓝银盒、chocolate pudding 棕盒、tomato sauce 红绿罐、alphabet soup 蓝红罐等）
+- 场景物体描述（cookie box、ramekin、stove、wooden cabinet、wine rack、plate、basket、black bowl）
+- 高处物体高度换算、多物体任务不要提前 `done` 等
+
+### 任务级 TASK HINT（按 `task.language` 动态追加）
+
+| 触发任务 | 提示内容 |
+|---|---|
+| `push the plate to the front of the stove` | 盘子后侧够不到，改抓盘子 `pick(rim="right", height_cm=1.5)` 再放到炉灶前区域（约画面 74% 宽、63% 高） |
+| 含 `wine bottle` | 先 `move_to(plane_cm=4)` 再 `pick(height_cm=5)`；柜顶 `place(surface_cm=23,height_cm=30)`；酒架 `surface_cm=18,height_cm=25` |
+| 含 `moka pot` | `pick(height_cm=2)`；炉灶 `place(agentview,surface_cm=2,height_cm=8)` 点击炉盘中心（约 25.3% 宽、60.7% 高）；第二个锅用 `place_same(dx_cm=5)` |
+| `pick up the black bowl in the top drawer...` | 顶层抽屉已打开，碗在抽屉内约 17cm 高：`move_to(plane_cm=20)` → `pick(rim="right",height_cm=19)` → 移到盘子再 wrist place |
+| `black bowl on the wooden cabinet` | 柜顶碗约 23cm 高：`move_to(plane_cm=26)` → `pick(rim="right",height_cm=25)` → move_to 盘子 → wrist place |
+
+> ⚠️ 注意：上述任务级提示属于针对性工程处理，评测结果中部分成功依赖这些提示（例如 goal 5、`libero_10` 8、`spatial` 4/9 等）。
+
+---
+
+## 7. Live Demo（`live_vlm_demo.py`）
+
+```bash
+$PY live_vlm_demo.py --suite libero_goal --task 8 --res 384 --display 384
+# 无窗口模式
+$PY live_vlm_demo.py --suite libero_goal --task 6 --res 384 --display 384 --no-window --max-episodes 1
+```
+
+- 架构：MuJoCo / OpenCV 始终在主线程（macOS GLFW 要求）；仅 HTTP 请求在后台线程 `VlmRequest`
+- 窗口：左侧 AGENTVIEW、右侧 WRIST；下方显示 episode/turn/steps/eef/夹爪/当前工具调用/结果/模型最新 reasoning 摘要
+- 快捷键：`Q/ESC` 退出、`R` 重播、`N` 下一任务、`SPACE` 暂停/恢复
+- 每个仿真步都会通过 `step_callback` 刷新窗口，机械臂动作实时可见
+- 输出目录 `runs_vlm_live/<时间戳>_<suite>_task<id>_init0/`：
+  - `trajectory.log`：人类可读完整轨迹，实时 flush（含模型输入 state、`[reasoning_content]`、`[content]`、`[tool_call]`、`[tool_result]`、state after）
+  - `trajectory.jsonl`：机器可读 JSON Lines（episode_start / llm_turn / tool_result / error / episode_end）
+  - `epXX_turnYY_agentview.png` / `_wrist.png`：每轮快照
+  - `episode_XX.json`：每 episode 摘要
+
+---
+
+## 8. 评测结果
+
+### 8.1 当前已验证通过集合（单 init_idx=0，无重试；分项重测汇总）
+
+| Suite | 已验证通过任务 | 数量 |
+|---|---|---|
+| `libero_spatial` | 0, 1, 2, 3, 5, 6, 7, 8, 9 | **9/10** |
+| `libero_object` | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9（全部） | **10/10** |
+| `libero_goal` | 1, 4, 5, 6, 8, 9 | **6/10** |
+| `libero_10` | 1, 8 | **2/10** |
+| **合计** | | **27/40 = 67.5%** |
+
+各任务使用的关键设置（重测时）：
+- `libero_object` 全部任务：`res=512, display=512, --zoom`（标签可见）；其中部分任务通过一次重测
+- `libero_spatial` 任务 3/5/6/8/9、`libero_goal` 9 等：`res=384, --zoom`；其余空间/目标桌面任务 `res=384` 或 512 无 zoom
+- `libero_10` task 1、8：`res=512, --zoom`，使用官方 520 步上限
+
+> ⚠️ 评测口径说明：
+> - 这是各轮优化后**分项重测汇总的“已验证通过集合”**，不是单次连续完整 40 任务跑出的统一数值；
+> - 每个任务只跑了 `init_idx=0` 一个初始状态，未做 50 个 init state 的完整标准评测（40×50=2000 episodes）；
+> - 早期一次完整 40 任务单跑（res=384、无 zoom、无任务提示、230/320 步）的结果为 **9/40**；后续多轮优化逐步提升到 27/40。
+
+### 8.2 当前仍失败的 13 个任务
+
+| Suite | 任务 | 失败原因 |
+|---|---|---|
+| `libero_spatial` 4 | 抽屉里的碗→盘子 | 顶层抽屉初始已开，碗在抽屉内 ~17cm 高；VLM 首次抓取像素偏差/抽屉碰撞易耗尽步数（脚本化真值像素 184 步可完成） |
+| `libero_goal` 0, 3 | 开抽屉 / 开抽屉放碗 | 需要侧向抓把手+拉开的新 skill；俯视接近被柜体/抽屉面板挡住 |
+| `libero_goal` 2 | 红酒瓶上柜顶 | 旁边黑碗挡住夹爪下降路径；瓶身高易在搬运/放置时碰撞 |
+| `libero_goal` 7 | 打开炉灶 | 需要旋转炉灶旋钮关节，现有工具只做平移/开合 |
+| `libero_10` 0,2,3,4,5,6,7,9 | 多阶段长程任务 | 涉及抽屉/微波炉/开炉灶、多物体识别、第二目标定位与 520 步预算 |
+
+### 8.3 运行批量评测
+
+```bash
+# 默认 8 个抽样任务
+$PY eval_vlm_batch.py --out-dir runs_vlm_agent_new --res 384 --display 384 --zoom --retries 0
+
+# 跑全部 40 个任务
+tasks=(); for s in libero_spatial libero_object libero_goal libero_10; do for i in {0..9}; do tasks+=("$s:$i"); done; done
+$PY eval_vlm_batch.py --out-dir runs_vlm_agent_v3_all40_new --res 384 --display 384 --retries 0 --tasks "${tasks[@]}"
+
+# 推荐的 object 专项配置
+$PY eval_vlm_batch.py --out-dir runs_vlm_object_512 --res 512 --display 512 --zoom --retries 0 \
+  --tasks libero_object:0 libero_object:1 libero_object:2 libero_object:3 libero_object:4 \
+          libero_object:5 libero_object:6 libero_object:7 libero_object:8 libero_object:9
+```
+
+`eval_vlm_batch.py` 会在 `--out-dir` 生成：
+- 每个任务目录 `.../episode.json`、`run.log`（或 `run_retryN.log`）、每轮截图
+- `batch_results.json`
+- `SUMMARY.md`（逐任务结果表）
+
+---
+
+## 9. 日志与输出说明
+
+`vlm_libero_agent.py` 单任务目录 `<out-dir>/<suite>_task<id>_init<idx>/`：
+- `run.log`：标准输出日志（含 reasoning 摘要、tool call、result、每轮状态）
+- `episode.json`：完整 episode 记录（成功/步数/轮数/耗时/每轮 call、result、reasoning、content、eef、GT debug 位置）
+- `turnXX_agentview.png` / `turnXX_wrist.png` / `turnXX_zoom.png`（如启用）
+- `final_agentview.png` / `final_wrist.png`
+
+---
+
+## 10. 常见问题与排查
+
+| 现象 | 处理 |
+|---|---|
+| `无法连接到API服务` / Connection refused | 检查模型服务是否在 `--api-base` 指定的地址/端口上运行（本地端口转发或服务进程），以及 API Key 是否正确 |
+| `/health` 显示 `images:false`，或 `/v1/models` 显示纯文本 | Strata 能力上报已知 bug；以实际视觉请求为准，不要据此判定模型不支持图片 |
+| 模型服务无响应 / 高分辨率 OOM | 连续发送多张 512 图片可能增加服务端内存压力；建议默认 384，object 需要读标签时再用 512+zoom，并确保服务端资源充足 |
+| 抓取总是 MISSED | 检查 WRIST 像素是否对准物体中心、`height_cm` 是否合适（见标定表）；看 `turnXX_wrist.png` |
+| 放置差 3~5cm 导致失败 | LIBERO 放置成功要求物心距离 <0.03m；检查是否应使用 wrist place、是否碗沿偏移被正确补偿 |
+| `pixel not on table plane` | click 到地平线以上或无效区域；重新点击桌面物体 |
+| OpenCV 窗口无法弹出 | 使用 `--no-window` 无窗口模式；或检查 Python 环境是否带 cv2 + 桌面会话 |
+| 桌面/地面高度不对（拿不到物体/撞桌面） | 检查 `table_z` 自动检测；living room/floor/tabletop/kitchen/study 高度不同 |
+
+---
+
+## 11. 后续优化方向
+
+1. **非抓取交互技能**：侧向抓抽屉把手并拉开/推回、旋转炉灶旋钮、开关微波炉门 —— 可解锁 `goal` 0/3/7、`spatial` 4、`libero_10` 2/3/9 等。
+2. **抓取避障**：针对目标旁边有障碍物（如红酒瓶旁的黑碗）增加抓取点偏移/近障碍检测或先移开障碍。
+3. **多阶段任务编排**：复用 `place_same`，加入更稳的第二目标定位与状态检查，完善 `libero_10` 4/5/6/7 等。
+4. **统一高分辨率视觉**：为 `libero_object`/`libero_10` 稳定启用 512+ZOOM，同时控制服务端显存/内存压力（可尝试 384+zoom 或局部裁剪）。
+5. **多 init state 评测**：按 LIBERO 标准对每个任务跑多个 init_state，统计真实成功率而非单次 init0。
+
+---
+
+*Last updated: 2026-12-27*

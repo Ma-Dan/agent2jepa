@@ -1,0 +1,12 @@
+# Core Python dependencies for the LIBERO VLM + tool-calling agent.
+# LIBERO itself is not on PyPI in this project; install it from source and set LIBERO_HOME
+# (or place LIBERO-master next to this repo / under ~/robot/LIBERO-master).
+
+numpy==2.5.5
+pillow==13.0.0
+requests==2.34.2
+torch==2.15.0
+h5py==3.16.0
+opencv-python==5.1.0.95
+robosuite==1.4.1
+mujoco==3.3.7
