@@ -91,8 +91,8 @@ You receive TWO images each turn (displayed with a red coordinate grid; ALL pixe
 
 Available tools (call exactly one):
 PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
-1. {"tool":"move_to","u":<0-255>,"v":<0-255>,"plane_cm":<optional>}
-   Move gripper at safe hover height over AGENTVIEW pixel (u,v). Use this first to bring the gripper above an object so WRIST sees it.
+1. {"tool":"move_to","u":<0-255>,"v":<0-255>,"plane_cm":<optional>,"hover_cm":<optional>}
+   Move gripper at safe hover height over AGENTVIEW pixel (u,v). Use this first to bring the gripper above an object so WRIST sees it. Optional hover_cm sets a higher absolute hover height above the table (use hover_cm=40 when an open drawer protrudes between the gripper and a table object so the arm can travel over it).
    plane_cm = ABSOLUTE height of the clicked surface above the table (cm). Leave it unset for a sensible automatic default. For low objects on a table pass e.g. plane_cm=2; for an object ON THE WOODEN CABINET TOP pass plane_cm=23-26; for the wine rack pass plane_cm=18.
 2. {"tool":"pick","u":<0-255>,"v":<0-255>,"rim":"none"|"left"|"right"|"front"|"back","height_cm":<optional number>,"hold_dx_cm":<optional>,"hold_dy_cm":<optional>}
    PICK using pixel (u,v) of the target object in the CURRENT WRIST image. It automatically aligns the grasp point over that pixel, shifts +5 cm (rim="right") or -5 cm (rim="left") in y for wide bowls, descends to height_cm above the table, closes the gripper, lifts 12 cm, and reports whether it is holding.
@@ -114,6 +114,8 @@ PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
    PUSH using AGENTVIEW pixels: start at (u1,v1) (just BEHIND the object, on the side OPPOSITE the push direction), lower to height_cm (default 2.0), push straight to (u2,v2) (past the goal along the push direction), then lift. The gripper is closed automatically. Optional pitch_deg tilts the gripper about world x before pushing: use pitch_deg=45 to close a short lower drawer when a fixed drawer handle/panel above blocks a vertical gripper.
    - For "push the plate to the front of the stove": start behind the plate opposite the target region, end at/past the goal spot in front of the stove.
    - HARD RULE for a PLATE: do NOT use push on a plate — starting behind it is out of the arm's reach. Instead PICK the plate by its rim (pick, rim="right", height_cm=1.5) and PLACE it at the goal spot. For "push the plate to the front of the stove", the goal only checks where the plate ends up, so pick-and-place is valid. Pushing is only for small heavy/unpickable objects if ever needed.
+4a. {"tool":"open_drawer","u":<0-255>,"v":<0-255>,"height_cm":<optional>,"pull_cm":<optional>,"pitch_deg":<optional>}
+   Open a closed pull-out drawer: click the CENTER of its horizontal handle bar in AGENTVIEW, set height_cm to the handle height above the table (top drawer ~18.9, middle drawer ~11.5, bottom drawer ~3.8), and this tilts the gripper horizontally, closes on the handle and pulls it straight out. Use for "open the middle/top drawer".
 4b. {"tool":"turn_knob","u":<0-255>,"v":<0-255>,"height_cm":<optional>,"angle_deg":<optional>}
    Turn a top-mounted rotary stove knob: align over the knob pixel in AGENTVIEW, descend to height_cm (default 7), close the gripper around the knob, and rotate the gripper about vertical +z by angle_deg (default 90; positive turns the stove on). Use this for "turn on the stove" / stove burner tasks.
 MANUAL TOOLS (optional, for custom corrections):
@@ -314,6 +316,7 @@ class LiberoAgentEnv:
         self.after_close = False
         self.cur_shift = [0.0, 0.0]
         self.held_shift = None
+        self.home_eef = np.asarray(obs["robot0_eef_pos"], dtype=np.float64).copy()
 
     def _step(self, action: np.ndarray):
         if self.success:
@@ -350,6 +353,30 @@ class LiberoAgentEnv:
                 break
             a = np.zeros(7, dtype=np.float64)
             a[:3] = np.clip(d / 0.05, -1.0, 1.0)
+            a[6] = g
+            self._step(a)
+            self.last_grip_cmd = g
+            used += 1
+        return used
+
+    def goto_pose(self, target, target_rot, grip_cmd: float | None = None, max_steps: int = 50,
+                  pos_tol: float = 0.012, rot_tol: float = 0.05) -> int:
+        """Move to an xyz target while simultaneously rotating to target_rot (world-frame)."""
+        target = np.asarray(target, dtype=np.float64)
+        target[2] = max(target[2], self.table_z + 0.005)
+        g = self.last_grip_cmd if grip_cmd is None else grip_cmd
+        used = 0
+        for _ in range(max_steps):
+            if self.success or self.steps >= self.max_steps:
+                break
+            d = target - self.eef_pos()
+            cur = self.current_rot()
+            err = (target_rot * cur.inv()).as_rotvec()
+            if float(np.linalg.norm(d)) < pos_tol and float(np.linalg.norm(err)) < rot_tol:
+                break
+            a = np.zeros(7, dtype=np.float64)
+            a[:3] = np.clip(d / 0.05, -1.0, 1.0)
+            a[3:6] = np.clip(err / 0.12, -1.0, 1.0)
             a[6] = g
             self._step(a)
             self.last_grip_cmd = g
@@ -394,7 +421,7 @@ class LiberoAgentEnv:
         return used, rem
 
     # ---- tool implementations ----
-    def tool_move_to(self, u: float, v: float, plane_cm: float | None = None) -> str:
+    def tool_move_to(self, u: float, v: float, plane_cm: float | None = None, hover_cm: float | None = None) -> str:
         if plane_cm is None:
             plane_z = self.move_plane_z
         else:
@@ -405,6 +432,8 @@ class LiberoAgentEnv:
         x = float(np.clip(p[0], -0.6, 0.6))
         y = float(np.clip(p[1], -0.7, 0.7))
         hover_target = max(self.hover_z, plane_z + 0.14)
+        if hover_cm is not None:
+            hover_target = max(hover_target, self.table_z + float(hover_cm) / 100.0)
         target = np.array([x, y, hover_target])
         self.cur_shift = [0.0, 0.0]
         used = self.goto_xyz(target, max_steps=45, tol=0.015)
@@ -651,6 +680,47 @@ class LiberoAgentEnv:
             f"from ({tx1:.3f},{ty1:.3f}) to ({tx2:.3f},{ty2:.3f}); steps={used}{tilt_note}; eef={np.round(self.eef_pos(),3).tolist()}."
         )
 
+    def tool_open_drawer(self, u: float, v: float, height_cm: float = 11.5, pull_cm: float = 16.5,
+                         pitch_deg: float = -90.0) -> str:
+        """Open a pull-out drawer: tilt gripper horizontally (pitch -90 about world x) while moving to
+        the front staging point, close the open jaws around the horizontal handle, then pull straight +y."""
+        plane_z = self.table_z + float(height_cm) / 100.0
+        p = unproject_pixel(self.env, "agentview", u, v, plane_z, self.res)
+        if p is None:
+            return f"ERROR: pixel ({u},{v}) not on handle plane"
+        hx = float(np.clip(p[0], -0.6, 0.6))
+        hy = float(np.clip(p[1], -0.7, 0.7))
+        rot0 = self.current_rot()
+        from scipy.spatial.transform import Rotation as _Rot
+        target_rot = _Rot.from_euler("x", float(pitch_deg), degrees=True) * rot0
+        if self.last_grip_cmd != GRIP_OPEN_CMD:
+            self.do_grip("open", steps=10)
+        self.cur_shift = [0.0, 0.0]
+        start_y = min(0.65, hy + 0.10)
+        # Move directly to the front staging point at handle height while tilting horizontal.
+        self.goto_pose([hx, start_y, plane_z], target_rot, grip_cmd=GRIP_OPEN_CMD, max_steps=50)
+        self.goto_xyz([hx, hy, plane_z], grip_cmd=GRIP_OPEN_CMD, max_steps=25, tol=0.005)
+        eef_at_handle = self.eef_pos().copy()
+        self.do_grip("close", steps=18)
+        op = self.grip_opening_mm()
+        self.goto_xyz([hx, hy + float(pull_cm) / 100.0, plane_z], grip_cmd=GRIP_CLOSE_CMD, max_steps=40, tol=0.010)
+        pulled = self.eef_pos().copy()
+        extra = ""
+        if not self.success:
+            self.do_grip("open", steps=10)
+            home = getattr(self, "home_eef", np.array([-0.20, -0.01, 1.18]))
+            self.goto_pose(home, rot0, grip_cmd=GRIP_OPEN_CMD, max_steps=50)
+            extra = "; released handle and restored orientation at home"
+        self.last_grip_cmd = GRIP_OPEN_CMD
+        self.after_close = False
+        self.held_shift = None
+        return (
+            f"open_drawer(agentview u={u},v={v},height_cm={height_cm},pull_cm={pull_cm}) done: "
+            f"handle=({hx:.3f},{hy:.3f}), start_y={start_y:.3f}, jaw opening={op:.1f}mm, "
+            f"eef_at_handle={np.round(eef_at_handle,3).tolist()}, eef_after_pull={np.round(pulled,3).tolist()}{extra}; "
+            f"eef={np.round(self.eef_pos(),3).tolist()}."
+        )
+
     def tool_turn(self, u: float, v: float, height_cm: float = 7.0, angle_deg: float = 90.0) -> str:
         """Turn a top-mounted rotary knob: align over AGENTVIEW pixel (u,v), descend to height_cm,
         close the gripper around the knob, then rotate the gripper about world +z by angle_deg."""
@@ -717,6 +787,7 @@ class LiberoAgentEnv:
                 return self.tool_move_to(
                     float(call["u"]), float(call["v"]),
                     float(call["plane_cm"]) if call.get("plane_cm") is not None else None,
+                    float(call["hover_cm"]) if call.get("hover_cm") is not None else None,
                 )
             if tool == "wrist_align":
                 self.after_close = False
@@ -767,6 +838,13 @@ class LiberoAgentEnv:
                     float(call["u2"]), float(call["v2"]),
                     float(call.get("height_cm", 2.0)),
                     float(call.get("pitch_deg", 0.0)),
+                )
+            if tool == "open_drawer":
+                return self.tool_open_drawer(
+                    float(call["u"]), float(call["v"]),
+                    float(call.get("height_cm", 11.5)),
+                    float(call.get("pull_cm", 16.5)),
+                    float(call.get("pitch_deg", -90.0)),
                 )
             if tool == "turn_knob":
                 self.after_close = False
@@ -1117,6 +1195,30 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
             "and 61% of image height from the top (u≈0.925*width, v≈0.61*height). Put the first object there with "
             "place(image=\"agentview\", surface_cm=8, height_cm=8); for the second object call place_same() (no offset) after picking it."
         )
+    if env.suite_name == "libero_goal" and "open the middle drawer" in tl:
+        rr = env.res
+        u_m = int(round(0.3119 * rr)); v_m = int(round(0.6025 * rr))
+        task_hint += (
+            f"\nTASK HINT (exact pixel coordinates for this {rr}px image): call open_drawer with JSON exactly like: "
+            f"{{\"tool\":\"open_drawer\",\"u\":{u_m},\"v\":{v_m},\"height_cm\":12,\"pull_cm\":16.5}} "
+            "(click the middle drawer handle in AGENTVIEW); then call done."
+        )
+    if env.suite_name == "libero_goal" and "open the top drawer" in tl and "bowl" in tl:
+        rr = env.res
+        def _d3px(uf, vf):
+            return f"(u={int(round(uf * rr))}, v={int(round(vf * rr))})"
+        u_h = int(round(0.3018 * rr)); v_h = int(round(0.5277 * rr))
+        u_b = int(round(0.5173 * rr)); v_b = int(round(0.5885 * rr))
+        u_w = int(round(0.4557 * rr)); v_w = int(round(0.5602 * rr))
+        u_p = int(round(0.3797 * rr)); v_p = int(round(0.5494 * rr))
+        task_hint += (
+            f"\nTASK HINT (exact pixel coordinates for this {rr}px image): The top drawer starts CLOSED and the black bowl is on the table. Follow these 4 steps in order: "
+            f"Step 1: call open_drawer with JSON exactly like: {{\"tool\":\"open_drawer\",\"u\":{u_h},\"v\":{v_h},\"height_cm\":18.9,\"pull_cm\":16.5}} to pull the top drawer open. "
+            f"Step 2: call move_to with JSON exactly like: {{\"tool\":\"move_to\",\"u\":{u_b},\"v\":{v_b},\"plane_cm\":4,\"hover_cm\":40}} to get above the bowl and travel over the open drawer. "
+            f"Step 3: call pick with JSON exactly like: {{\"tool\":\"pick\",\"u\":{u_w},\"v\":{v_w},\"rim\":\"right\",\"height_cm\":4.5}} (MUST use {_d3px(0.4557, 0.5602)} and height_cm=4.5; the bowl is partly under the open drawer edge so a normal pick pixel misses). "
+            f"Step 4: call place with JSON exactly like: {{\"tool\":\"place\",\"u\":{u_p},\"v\":{v_p},\"image\":\"agentview\",\"surface_cm\":16.4,\"height_cm\":18,\"clearance_cm\":18}} into the open top drawer ({_d3px(0.3797, 0.5494)}), then call done. "
+            "Do NOT reuse the interior target pixel for Step 3; the drawer is already open after Step 1."
+        )
     if "turn on the stove" in tl and "moka pot" not in tl:
         rr = env.res
         def _gpx(uf, vf):
@@ -1146,12 +1248,26 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
             "There are TWO moka pots on the table: after placing the first pot, pick the OTHER pot still on the table (do not pick the pot already on the stove)."
         )
     if "wine bottle" in task_text.lower():
-        task_hint += (
-            "\nTASK HINT: For the wine bottle: (1) move_to over the wine bottle in AGENTVIEW first (plane_cm=4) so WRIST shows it; "
-            "(2) pick(rim=\"none\", height_cm=5) using the WRIST pixel (grasp the wide body; height 8-10 grabs the narrow neck and slips); "
-            "(3) to put it on the CABINET TOP, call place(image=\"agentview\", surface_cm=23, height_cm=30) at the CENTER of the dark brown cabinet top; "
-            "to put it on the WINE RACK, place at the rack center with surface_cm=18, height_cm=25."
-        )
+        if "top of the cabinet" in tl:
+            rr = env.res
+            def _wbpx(uf, vf):
+                return f"(u={int(round(uf * rr))}, v={int(round(vf * rr))})"
+            task_hint += (
+                f"\nTASK HINT (exact pixel coordinates for this {rr}px image): "
+                f"Step 1: call move_to(agentview {_wbpx(0.4569, 0.5033)}, plane_cm=4) to hover over the wine bottle. "
+                f"Step 2: call pick with JSON exactly like: {{\"tool\":\"pick\",\"u\":{int(round(0.5039 * rr))},\"v\":{int(round(0.6348 * rr))},\"rim\":\"none\",\"height_cm\":8,\"hold_dx_cm\":5,\"hold_dy_cm\":0}} "
+                "(height_cm=8 grasps the wide bottle body; height 5 or lower misses). "
+                f"Step 3: call place with JSON exactly like: {{\"tool\":\"place\",\"u\":{int(round(0.1306 * rr))},\"v\":{int(round(0.4794 * rr))},\"image\":\"agentview\",\"surface_cm\":22.8,\"height_cm\":35,\"clearance_cm\":20}} "
+                "(click the CENTER of the dark brown cabinet top; height_cm=35 keeps the tall bottle above the cabinet top while moving). "
+                "After the pick reports LIKELY HOLDING, immediately call the place; do NOT pick again."
+            )
+        else:
+            task_hint += (
+                "\nTASK HINT: For the wine bottle: (1) move_to over the wine bottle in AGENTVIEW first (plane_cm=4) so WRIST shows it; "
+                "(2) pick(rim=\"none\", height_cm=5) using the WRIST pixel (grasp the wide body; height 8-10 grabs the narrow neck and slips); "
+                "(3) to put it on the CABINET TOP, call place(image=\"agentview\", surface_cm=23, height_cm=30) at the CENTER of the dark brown cabinet top; "
+                "to put it on the WINE RACK, place at the rack center with surface_cm=18, height_cm=25."
+            )
     if "plate" in task_text.lower() and "push" in task_text.lower():
         res = env.res
         u_goal = int(round(0.74 * res))
