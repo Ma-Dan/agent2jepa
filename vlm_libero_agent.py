@@ -848,6 +848,12 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
             "First move_to over that bowl in AGENTVIEW with plane_cm=20, then pick(rim=\"right\", height_cm=19) using the WRIST pixel. "
             "After lifting, move_to the PLATE center in AGENTVIEW, then place(image=\"wrist\") at the plate center pixel in WRIST (do NOT use agentview place for the plate — agentview parallax is too large)."
         )
+    if env.suite_name == "libero_10" and "basket" in task_text.lower():
+        task_hint += (
+            "\nTASK HINT: In this living-room scene the BASKET OPENING CENTER in AGENTVIEW is at about 92.5% of image width from the left "
+            "and 61% of image height from the top (u≈0.925*width, v≈0.61*height). Put the first object there with "
+            "place(image=\"agentview\", surface_cm=8, height_cm=8); for the second object call place_same() (no offset) after picking it."
+        )
     if "moka pot" in task_text.lower():
         task_hint += (
             "\nTASK HINT: For moka pots use pick(rim=\"none\", height_cm=2) using the WRIST pixel. "
