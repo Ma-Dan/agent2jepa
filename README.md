@@ -130,7 +130,7 @@ $PY live_vlm_demo.py --suite libero_goal --task 8 --res 384 --display 384
 | 工具 | 参数 | 作用 |
 |---|---|---|
 | `move_to` | `u,v, plane_cm?` | 移动到 AGENTVIEW 像素 `(u,v)`（按目标平面高度反投影）上方安全悬停高度；`plane_cm` 用于高处物体（如柜顶 23~26cm） |
-| `pick` | `u,v, rim="none"\|"left"\|"right", height_cm?` | 抓取技能：对准 WRIST 像素 → 可选 y 方向 ±5cm 碗沿偏移 → 下降到 `table_z+height_cm` → 闭合 18 步 → 抬起。抓取结果用闭合后开口 mm 数判断是否成功（`held = op_after_lift >= 2.2mm`） |
+| `pick` | `u,v, rim="none"\|"left"\|"right", height_cm?, hold_dx_cm?, hold_dy_cm?` | 抓取技能：对准 WRIST 像素 → 可选 y 方向 ±5cm 碗沿偏移 → 下降到 `table_z+height_cm` → 闭合 18 步 → 抬起。抓取结果用闭合后开口 mm 数判断是否成功（`held = op_after_lift >= 2.2mm`）。`hold_dx_cm/hold_dy_cm` 可显式指定“夹爪 - 物心”的偏移（用于马克杯这类闭合时会滑到夹爪一侧的物体，`place` 会自动补偿） |
 | `place` | `u,v, image="wrist"\|"agentview", height_cm?, surface_cm?` | 放置技能：悬停目标上方（先垂直抬升再水平移动）→ 下降 → 松开 10 步 → 抬起。自动补偿碗沿抓取偏移。`surface_cm` 用于高处目标（柜顶 23、酒架 18、炉灶 2、篮子 8） |
 | `place_same` | `dx_cm?, dy_cm?, height_cm?` | 重复上一次 `place` 的目标位置（可加世界坐标偏移），用于把第 2/3 个物体放进同一篮子/炉灶，不需要重新点像素 |
 | `push` | `u1,v1,u2,v2,height_cm?` | 闭合夹爪沿 AGENTVIEW 两点直线低高度推动（注意：盘子后侧通常够不到，盘子建议直接 pick+place） |

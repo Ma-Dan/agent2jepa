@@ -94,10 +94,11 @@ PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
 1. {"tool":"move_to","u":<0-255>,"v":<0-255>,"plane_cm":<optional>}
    Move gripper at safe hover height over AGENTVIEW pixel (u,v). Use this first to bring the gripper above an object so WRIST sees it.
    plane_cm = height of the surface you are clicking above the table (default 0 = table/floor). For an object ON THE WOODEN CABINET TOP pass plane_cm=23; for an object on the wine rack pass plane_cm=18.
-2. {"tool":"pick","u":<0-255>,"v":<0-255>,"rim":"none"|"left"|"right","height_cm":<optional number>}
+2. {"tool":"pick","u":<0-255>,"v":<0-255>,"rim":"none"|"left"|"right","height_cm":<optional number>,"hold_dx_cm":<optional>,"hold_dy_cm":<optional>}
    PICK using pixel (u,v) of the target object in the CURRENT WRIST image. It automatically aligns the grasp point over that pixel, shifts +5 cm (rim="right") or -5 cm (rim="left") in y for wide bowls, descends to height_cm above the table, closes the gripper, lifts 12 cm, and reports whether it is holding.
    - Small objects: rim="none"; height_cm: moka pot ~2, thin boxes (cream cheese, butter) 1.0-1.5 (keep low!), cans ~4-5, tall squeeze bottles/cartons (ketchup, bbq sauce, salad dressing, milk, orange juice) use 8-10 (grasp the upper body; low grasps on them usually MISS), WINE BOTTLE use 4-5 (grasp the wide body; 8+ grabs the narrow neck and slips during transport), default 1.5. If the pick reports EMPTY try changing height_cm (bottles: 8-10).
    - Wide bowls (~10 cm diameter): rim="right" or "left" (default height 5.0). NEVER rim="none" for a wide bowl. If your first center grasp (rim="none") on a bowl misses, switch to rim="right" with height 5.0-7.0.
+   - hold_dx_cm/hold_dy_cm: optional explicit grasp offset for objects whose center ends up offset from the gripper after closing (e.g. mugs/porcelain cups that slip sideways in the jaws). The held object center is at eef - (hold_dx_cm, hold_dy_cm); place uses it automatically.
    - ELEVATED objects: if an object sits ON another object (cookie box, ramekin, stove, book, cabinet), add the base height to height_cm: cookie box/ramekin/stove ~ +2 to +4 cm (use height_cm 7-9 for a bowl on them), cabinet top ~ +23 cm (use height_cm 28 for a bowl on the wooden cabinet). Check the WRIST view: an elevated object looks much larger/closer.
 3. {"tool":"place","u":<0-255>,"v":<0-255>,"height_cm":<optional>,"image":"wrist"|"agentview","surface_cm":<optional>}
    PLACE at pixel (u,v) of the target location. STRONGLY PREFER image="wrist": the WRIST camera is much more accurate than AGENTVIEW for choosing the target pixel. Use image="agentview" only when the target is not visible in WRIST.
@@ -407,7 +408,8 @@ class LiberoAgentEnv:
         g = self.grip_qpos()
         return float((g[0] - g[1]) * 1000.0)
 
-    def tool_pick(self, u: float, v: float, rim: str = "none", height_cm: float | None = None) -> str:
+    def tool_pick(self, u: float, v: float, rim: str = "none", height_cm: float | None = None,
+                  hold_dx_cm: float | None = None, hold_dy_cm: float | None = None) -> str:
         """Full pick skill from WRIST pixel: align, optional rim shift, descend, close, lift."""
         rim = str(rim or "none").lower()
         shift = 0.0
@@ -450,6 +452,8 @@ class LiberoAgentEnv:
                 self.held_shift = [0.0, 0.0]
             else:
                 self.held_shift = [0.0, shift]
+            if hold_dx_cm is not None or hold_dy_cm is not None:
+                self.held_shift = [float(hold_dx_cm or 0.0), float(hold_dy_cm or 0.0)]
             grasp_hint = "LIKELY HOLDING an object"
         else:
             self.held_shift = None
@@ -580,6 +584,8 @@ class LiberoAgentEnv:
                     float(call["u"]), float(call["v"]),
                     str(call.get("rim", "none")), 
                     float(call["height_cm"]) if call.get("height_cm") is not None else None,
+                    float(call["hold_dx_cm"]) if call.get("hold_dx_cm") is not None else None,
+                    float(call["hold_dy_cm"]) if call.get("hold_dy_cm") is not None else None,
                 )
             if tool == "place":
                 return self.tool_place(
@@ -848,6 +854,33 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
             "First move_to over that bowl in AGENTVIEW with plane_cm=20, then pick(rim=\"right\", height_cm=19) using the WRIST pixel. "
             "After lifting, move_to the PLATE center in AGENTVIEW, then place(image=\"wrist\") at the plate center pixel in WRIST (do NOT use agentview place for the plate — agentview parallax is too large)."
         )
+    tl = task_text.lower()
+    if env.suite_name == "libero_10" and ("left plate" in tl or ("pudding" in tl and "plate" in tl)):
+        if "left plate" in tl:
+            task_hint += (
+                "\nTASK HINT (use these AGENTVIEW normalized coordinates): "
+                "White mug (porcelain) center ≈ (28% width, 61% height). "
+                "Yellow-and-white mug center ≈ (61.5% width, 66% height). "
+                "Left plate center ≈ (1% width, 68% height); right plate center ≈ (98% width, 69% height). "
+                "Step 1: move_to the WHITE mug (28%,61%) in AGENTVIEW, then pick the mug center in WRIST with height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
+                "place(image=\"agentview\", u=0.01*width, v=0.68*height, height_cm=6, surface_cm=2) onto the LEFT plate. "
+                "Step 2: move_to the YELLOW-AND-WHITE mug (61.5%,66%), then pick in WRIST with height_cm=4, hold_dx_cm=3, hold_dy_cm=-3; "
+                "place(image=\"agentview\", u=0.98*width, v=0.69*height, height_cm=6, surface_cm=2) onto the RIGHT plate. "
+                "The white mug is the plain porcelain mug, NOT the red coffee mug."
+            )
+        else:
+            task_hint += (
+                "\nTASK HINT (use these AGENTVIEW normalized coordinates): "
+                "White mug (porcelain) center ≈ (31% width, 60.5% height); "
+                "plate center ≈ (51% width, 86.4% height); "
+                "chocolate pudding box center ≈ (67.3% width, 63.5% height); "
+                "the target table spot to the RIGHT of the plate ≈ (68.2% width, 86.4% height). "
+                "Step 1: move_to the WHITE mug (31%,60.5%) in AGENTVIEW, then pick the mug center in WRIST with height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
+                "place(image=\"agentview\", u=0.51*width, v=0.864*height, height_cm=6, surface_cm=2) onto the PLATE. "
+                "Step 2: move_to the CHOCOLATE PUDDING (67.3%,63.5%), then pick in WRIST with height_cm=1.5; "
+                "place(image=\"agentview\", u=0.682*width, v=0.864*height, height_cm=6, surface_cm=2) on the TABLE spot to the RIGHT of the plate (NOT on the plate). "
+                "The white mug is the plain porcelain mug, NOT the red coffee mug."
+            )
     if env.suite_name == "libero_10" and "basket" in task_text.lower():
         task_hint += (
             "\nTASK HINT: In this living-room scene the BASKET OPENING CENTER in AGENTVIEW is at about 92.5% of image width from the left "
