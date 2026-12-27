@@ -93,7 +93,7 @@ Available tools (call exactly one):
 PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
 1. {"tool":"move_to","u":<0-255>,"v":<0-255>,"plane_cm":<optional>}
    Move gripper at safe hover height over AGENTVIEW pixel (u,v). Use this first to bring the gripper above an object so WRIST sees it.
-   plane_cm = height of the surface you are clicking above the table (default 0 = table/floor). For an object ON THE WOODEN CABINET TOP pass plane_cm=23; for an object on the wine rack pass plane_cm=18.
+   plane_cm = ABSOLUTE height of the clicked surface above the table (cm). Leave it unset for a sensible automatic default. For low objects on a table pass e.g. plane_cm=2; for an object ON THE WOODEN CABINET TOP pass plane_cm=23-26; for the wine rack pass plane_cm=18.
 2. {"tool":"pick","u":<0-255>,"v":<0-255>,"rim":"none"|"left"|"right","height_cm":<optional number>,"hold_dx_cm":<optional>,"hold_dy_cm":<optional>}
    PICK using pixel (u,v) of the target object in the CURRENT WRIST image. It automatically aligns the grasp point over that pixel, shifts +5 cm (rim="right") or -5 cm (rim="left") in y for wide bowls, descends to height_cm above the table, closes the gripper, lifts 12 cm, and reports whether it is holding.
    - Small objects: rim="none"; height_cm: moka pot ~2, thin boxes (cream cheese, butter) 1.0-1.5 (keep low!), cans ~4-5, tall squeeze bottles/cartons (ketchup, bbq sauce, salad dressing, milk, orange juice) use 8-10 (grasp the upper body; low grasps on them usually MISS), WINE BOTTLE use 4-5 (grasp the wide body; 8+ grabs the narrow neck and slips during transport), default 1.5. If the pick reports EMPTY try changing height_cm (bottles: 8-10).
@@ -362,8 +362,11 @@ class LiberoAgentEnv:
         self.last_grip_cmd = cmd
 
     # ---- tool implementations ----
-    def tool_move_to(self, u: float, v: float, plane_cm: float = 0.0) -> str:
-        plane_z = self.move_plane_z + float(plane_cm) / 100.0
+    def tool_move_to(self, u: float, v: float, plane_cm: float | None = None) -> str:
+        if plane_cm is None:
+            plane_z = self.move_plane_z
+        else:
+            plane_z = self.table_z + float(plane_cm) / 100.0
         p = unproject_pixel(self.env, "agentview", u, v, plane_z, self.res)
         if p is None:
             return f"ERROR: pixel ({u},{v}) not on table plane"
@@ -568,7 +571,10 @@ class LiberoAgentEnv:
         try:
             if tool == "move_to":
                 self.after_close = False
-                return self.tool_move_to(float(call["u"]), float(call["v"]), float(call.get("plane_cm", 0.0)))
+                return self.tool_move_to(
+                    float(call["u"]), float(call["v"]),
+                    float(call["plane_cm"]) if call.get("plane_cm") is not None else None,
+                )
             if tool == "wrist_align":
                 self.after_close = False
                 return self.tool_wrist_align(float(call["u"]), float(call["v"]))
@@ -856,29 +862,33 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
         )
     tl = task_text.lower()
     if env.suite_name == "libero_10" and ("left plate" in tl or ("pudding" in tl and "plate" in tl)):
+        rr = env.res
+        def _px(uf, vf):
+            return f"(u={int(round(uf * rr))}, v={int(round(vf * rr))})"
         if "left plate" in tl:
             task_hint += (
-                "\nTASK HINT (use these AGENTVIEW normalized coordinates): "
-                "White mug (porcelain) center ≈ (28% width, 61% height). "
-                "Yellow-and-white mug center ≈ (61.5% width, 66% height). "
-                "Left plate center ≈ (1% width, 68% height); right plate center ≈ (98% width, 69% height). "
-                "Step 1: move_to the WHITE mug (28%,61%) in AGENTVIEW, then pick the mug center in WRIST with height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
-                "place(image=\"agentview\", u=0.01*width, v=0.68*height, height_cm=6, surface_cm=2) onto the LEFT plate. "
-                "Step 2: move_to the YELLOW-AND-WHITE mug (61.5%,66%), then pick in WRIST with height_cm=4, hold_dx_cm=3, hold_dy_cm=-3; "
-                "place(image=\"agentview\", u=0.98*width, v=0.69*height, height_cm=6, surface_cm=2) onto the RIGHT plate. "
+                f"\nTASK HINT (exact pixel coordinates for this {rr}px image): "
+                f"AGENTVIEW: white mug (porcelain) center {_px(0.283, 0.610)}; yellow-and-white mug center {_px(0.615, 0.661)}; "
+                f"left plate center {_px(0.01, 0.68)}; right plate center {_px(0.98, 0.69)}. "
+                f"Step 1: move_to{_px(0.283, 0.610)} with plane_cm=1.5; the WRIST image then shows the white mug at {_px(0.524, 0.575)} — "
+                f"pick{_px(0.524, 0.575)} with rim=\"none\", height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
+                f"place(image=\"agentview\", ...{_px(0.01, 0.68)}, height_cm=6, surface_cm=2) onto the LEFT plate. "
+                f"Step 2: move_to{_px(0.615, 0.661)} with plane_cm=1.5; WRIST then shows the yellow-and-white mug at {_px(0.482, 0.567)} — "
+                f"pick{_px(0.482, 0.567)} with rim=\"none\", height_cm=4, hold_dx_cm=3, hold_dy_cm=-3; "
+                f"place(image=\"agentview\", ...{_px(0.98, 0.69)}, height_cm=6, surface_cm=2) onto the RIGHT plate. "
                 "The white mug is the plain porcelain mug, NOT the red coffee mug."
             )
         else:
             task_hint += (
-                "\nTASK HINT (use these AGENTVIEW normalized coordinates): "
-                "White mug (porcelain) center ≈ (31% width, 60.5% height); "
-                "plate center ≈ (51% width, 86.4% height); "
-                "chocolate pudding box center ≈ (67.3% width, 63.5% height); "
-                "the target table spot to the RIGHT of the plate ≈ (68.2% width, 86.4% height). "
-                "Step 1: move_to the WHITE mug (31%,60.5%) in AGENTVIEW, then pick the mug center in WRIST with height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
-                "place(image=\"agentview\", u=0.51*width, v=0.864*height, height_cm=6, surface_cm=2) onto the PLATE. "
-                "Step 2: move_to the CHOCOLATE PUDDING (67.3%,63.5%), then pick in WRIST with height_cm=1.5; "
-                "place(image=\"agentview\", u=0.682*width, v=0.864*height, height_cm=6, surface_cm=2) on the TABLE spot to the RIGHT of the plate (NOT on the plate). "
+                f"\nTASK HINT (exact pixel coordinates for this {rr}px image): "
+                f"AGENTVIEW: white mug (porcelain) center {_px(0.312, 0.605)}; plate center {_px(0.51, 0.864)}; "
+                f"chocolate pudding box {_px(0.673, 0.635)}; target table spot to the RIGHT of the plate {_px(0.682, 0.864)}. "
+                f"Step 1: move_to{_px(0.312, 0.605)} with plane_cm=1.5; WRIST then shows the white mug at {_px(0.522, 0.580)} — "
+                f"pick{_px(0.522, 0.580)} with rim=\"none\", height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
+                f"place(image=\"agentview\", ...{_px(0.51, 0.864)}, height_cm=6, surface_cm=2) onto the PLATE. "
+                f"Step 2: move_to{_px(0.673, 0.635)} with plane_cm=2; WRIST then shows the pudding at {_px(0.488, 0.544)} — "
+                f"pick{_px(0.488, 0.544)} with rim=\"none\", height_cm=1.5; "
+                f"place(image=\"agentview\", ...{_px(0.682, 0.864)}, height_cm=6, surface_cm=2) on the TABLE spot to the RIGHT of the plate (NOT on the plate). "
                 "The white mug is the plain porcelain mug, NOT the red coffee mug."
             )
     if env.suite_name == "libero_10" and "basket" in task_text.lower():
