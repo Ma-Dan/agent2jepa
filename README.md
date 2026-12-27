@@ -247,7 +247,24 @@ $PY live_vlm_demo.py --suite libero_goal --task 6 --res 384 --display 384 --no-w
 
 **无**（40/40 已逐个验证通过，单 `init_idx=0`、无重试、按任务设置 `res/zoom` 与任务提示）。
 
-### 8.3 运行批量评测
+### 8.3 完整标准评测（40 tasks × 50 init states = 2000 episodes）
+
+`eval_libero_standard.py` 用于运行 50 个初始化状态的完整 LIBERO 评测：按任务选择已验证的 `res/zoom` 配置，无重试，逐个 episode 写 `episode.json` 并支持断点续跑。
+
+```bash
+# 建议使用 STRATA_API_KEY 环境变量；单 worker 更快（模型服务并发请求会互相争抢变慢）
+STRATA_API_KEY=... $PY -u eval_libero_standard.py \
+  --out-dir runs_standard_40x50 --workers 1 --init-count 50 --max-turns 10
+
+# 查看当前摘要 / 断点续跑（已有 episode.json 会跳过）
+$PY eval_libero_standard.py --out-dir runs_standard_40x50 --init-count 50 --summary-only
+```
+
+- 输出：`runs_standard_40x50/<suite>_task<id>_init<k>/`、`standard_summary.json`、`SUMMARY.md`、`progress.jsonl`
+- 进行中的完整评测输出目录：`runs_standard_40x50/`（PID 在 `runs_standard_40x50.pid`，驱动日志 `runs_standard_40x50_driver.log`）
+- ⚠️ 说明：8.1 的 **40/40** 是单 `init_idx=0` 分项验证结果；当前部分 TASK HINT 中的像素坐标按 init0 标定，完整 50-init 评测结果可能明显低于该值，应以完整评测实际输出为准。
+
+### 8.4 运行批量评测
 
 ```bash
 # 默认 8 个抽样任务
