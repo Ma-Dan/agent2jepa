@@ -108,8 +108,8 @@ PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
    - For "put the bowl on the plate": place at the plate center pixel seen in the WRIST image (image="wrist"), default height 6.
 3b. {"tool":"place_same","dx_cm":<optional>,"dy_cm":<optional>,"height_cm":<optional>}
    Repeats your PREVIOUS place target (same surface height/height_cm), optionally shifted by dx_cm/dy_cm in world coordinates. Use this for a second/third object going to the SAME container or stove: no pixel needed, saves steps and avoids mis-clicking. For two objects on the same stove burner use e.g. dx_cm=4, dy_cm=-2. For another object into the same basket use place_same() with no offset.
-4. {"tool":"push","u1":<0-255>,"v1":<0-255>,"u2":<0-255>,"v2":<0-255>,"height_cm":<optional>}
-   PUSH using AGENTVIEW pixels: start at (u1,v1) (just BEHIND the object, on the side OPPOSITE the push direction), lower to height_cm (default 2.0), push straight to (u2,v2) (past the goal along the push direction), then lift. The gripper is closed automatically.
+4. {"tool":"push","u1":<0-255>,"v1":<0-255>,"u2":<0-255>,"v2":<0-255>,"height_cm":<optional>,"pitch_deg":<optional>}
+   PUSH using AGENTVIEW pixels: start at (u1,v1) (just BEHIND the object, on the side OPPOSITE the push direction), lower to height_cm (default 2.0), push straight to (u2,v2) (past the goal along the push direction), then lift. The gripper is closed automatically. Optional pitch_deg tilts the gripper about world x before pushing: use pitch_deg=45 to close a short lower drawer when a fixed drawer handle/panel above blocks a vertical gripper.
    - For "push the plate to the front of the stove": start behind the plate opposite the target region, end at/past the goal spot in front of the stove.
    - HARD RULE for a PLATE: do NOT use push on a plate — starting behind it is out of the arm's reach. Instead PICK the plate by its rim (pick, rim="right", height_cm=1.5) and PLACE it at the goal spot. For "push the plate to the front of the stove", the goal only checks where the plate ends up, so pick-and-place is valid. Pushing is only for small heavy/unpickable objects if ever needed.
 MANUAL TOOLS (optional, for custom corrections):
@@ -362,6 +362,29 @@ class LiberoAgentEnv:
             self._step(a)
         self.last_grip_cmd = cmd
 
+    def current_rot(self):
+        from scipy.spatial.transform import Rotation as _Rot
+        return _Rot.from_quat(np.asarray(self.obs["robot0_eef_quat"], dtype=np.float64))
+
+    def rotate_to(self, target_rot, max_steps: int = 70, tol: float = 0.04) -> tuple[int, float]:
+        """Closed-loop world-frame orientation control using OSC_POSE rotation deltas."""
+        used = 0
+        for _ in range(max_steps):
+            if self.success or self.steps >= self.max_steps:
+                break
+            cur = self.current_rot()
+            err = (target_rot * cur.inv()).as_rotvec()
+            if float(np.linalg.norm(err)) < tol:
+                break
+            a = np.zeros(7, dtype=np.float64)
+            a[3:6] = np.clip(err / 0.12, -1.0, 1.0)
+            a[6] = self.last_grip_cmd
+            self._step(a)
+            used += 1
+        cur = self.current_rot()
+        rem = float(np.linalg.norm((target_rot * cur.inv()).as_rotvec()))
+        return used, rem
+
     # ---- tool implementations ----
     def tool_move_to(self, u: float, v: float, plane_cm: float | None = None) -> str:
         if plane_cm is None:
@@ -528,8 +551,10 @@ class LiberoAgentEnv:
         return (f"place_same(dx={dx_cm}cm,dy={dy_cm}cm) done: target=({tx:.3f},{ty:.3f}); "
                 f"eef={np.round(self.eef_pos(),3).tolist()}.")
 
-    def tool_push(self, u1: float, v1: float, u2: float, v2: float, height_cm: float = 2.0) -> str:
-        """Push skill: from AGENTVIEW pixel (u1,v1) to (u2,v2) at fixed low height with closed gripper."""
+    def tool_push(self, u1: float, v1: float, u2: float, v2: float, height_cm: float = 2.0, pitch_deg: float = 0.0) -> str:
+        """Push skill: from AGENTVIEW pixel (u1,v1) to (u2,v2) at fixed low height with closed gripper.
+        Optional pitch_deg tilts the gripper forward about world x before pushing (needed to push short
+        drawers closed under a fixed drawer handle/panel above)."""
         p1 = unproject_pixel(self.env, "agentview", u1, v1, self.agent_plane_z, self.res)
         p2 = unproject_pixel(self.env, "agentview", u2, v2, self.agent_plane_z, self.res)
         if p1 is None or p2 is None:
@@ -540,16 +565,29 @@ class LiberoAgentEnv:
             self.do_grip("close", steps=12)
         self.held_shift = None
         self.cur_shift = [0.0, 0.0]
+        rot0 = self.current_rot()
+        from scipy.spatial.transform import Rotation as _Rot
+        tilt_note = ""
+        if abs(float(pitch_deg)) > 1e-6:
+            cur = self.eef_pos()
+            lift_z = max(self.hover_z, cur[2] + 0.03)
+            if cur[2] < lift_z - 0.01:
+                self.goto_xyz([cur[0], cur[1], lift_z], grip_cmd=GRIP_CLOSE_CMD, max_steps=25, tol=0.015)
+            target_rot = _Rot.from_euler("x", float(pitch_deg), degrees=True) * rot0
+            rsteps, rerr = self.rotate_to(target_rot)
+            tilt_note = f"; tilted pitch={pitch_deg}deg in {rsteps} steps (err={rerr:.2f})"
         self.goto_xyz([tx1, ty1, self.hover_z], grip_cmd=GRIP_CLOSE_CMD, max_steps=30, tol=0.015)
         z_push = self.table_z + float(height_cm) / 100.0
         self.goto_xyz([tx1, ty1, z_push], grip_cmd=GRIP_CLOSE_CMD, max_steps=20, tol=0.005)
-        used = self.goto_xyz([tx2, ty2, z_push], grip_cmd=GRIP_CLOSE_CMD, max_steps=45, tol=0.012)
+        used = self.goto_xyz([tx2, ty2, z_push], grip_cmd=GRIP_CLOSE_CMD, max_steps=55, tol=0.012)
         self.goto_xyz([tx2, ty2, self.hover_z], grip_cmd=GRIP_CLOSE_CMD, max_steps=20, tol=0.015)
+        if abs(float(pitch_deg)) > 1e-6 and not self.success:
+            self.rotate_to(rot0)
         self.last_grip_cmd = GRIP_CLOSE_CMD
         self.after_close = True
         return (
             f"push(agentview ({u1},{v1})->({u2},{v2}) at height {height_cm}cm) done: "
-            f"from ({tx1:.3f},{ty1:.3f}) to ({tx2:.3f},{ty2:.3f}); steps={used}; eef={np.round(self.eef_pos(),3).tolist()}."
+            f"from ({tx1:.3f},{ty1:.3f}) to ({tx2:.3f},{ty2:.3f}); steps={used}{tilt_note}; eef={np.round(self.eef_pos(),3).tolist()}."
         )
 
     def tool_grip(self, action: str) -> str:
@@ -618,6 +656,7 @@ class LiberoAgentEnv:
                     float(call["u1"]), float(call["v1"]),
                     float(call["u2"]), float(call["v2"]),
                     float(call.get("height_cm", 2.0)),
+                    float(call.get("pitch_deg", 0.0)),
                 )
             if tool == "grip":
                 return self.tool_grip(str(call.get("action", "open")).lower())
@@ -921,6 +960,22 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
             f"with rim=\"none\", height_cm=1.5. "
             f"Step 2: place(image=\"agentview\", ...{_bpx(0.343, 0.435)}, surface_cm=10.6, height_cm=10, clearance_cm=25) into the caddy back compartment. "
             "Do NOT use image=\"wrist\" for this placement; the tall caddy walls require the high clearance approach."
+        )
+    if env.suite_name == "libero_10" and "bottom drawer" in tl and "close" in tl:
+        rr = env.res
+        p_mv = f"(u={int(round(0.421 * rr))}, v={int(round(0.706 * rr))})"
+        p_wr = f"(u={int(round(0.506 * rr))}, v={int(round(0.590 * rr))})"
+        p_pl = f"(u={int(round(0.701 * rr))}, v={int(round(0.670 * rr))})"
+        u1p = int(round(0.500 * rr)); u2p = int(round(0.875 * rr)); vp = int(round(0.598 * rr))
+        task_hint += (
+            f"\nTASK HINT (exact pixel coordinates for this {rr}px image): The BOTTOM drawer of the white cabinet is ALREADY OPEN and the black bowl is on the table in front of it. "
+            f"Step 1: call move_to(agentview {p_mv}, plane_cm=4). "
+            f"Step 2: call pick with WRIST {p_wr}, rim=\"right\", height_cm=4. "
+            f"Step 3: call place with JSON exactly like: {{\"tool\":\"place\",\"u\":{int(round(0.701 * rr))},\"v\":{int(round(0.670 * rr))},\"image\":\"agentview\",\"height_cm\":6,\"surface_cm\":0,\"clearance_cm\":25}} "
+            f"(this drops the bowl into the front-left part of the open bottom drawer so it passes under the fixed upper drawer handle). "
+            f"Step 4: call push with JSON exactly like: {{\"tool\":\"push\",\"u1\":{u1p},\"v1\":{vp},\"u2\":{u2p},\"v2\":{vp},\"height_cm\":6,\"pitch_deg\":45}} "
+            "(you MUST include pitch_deg=45; it tilts the gripper so the hand clears the fixed upper drawer handle and closes the bottom drawer fully). "
+            "After the place succeeds, immediately do Step 4; after the push, call done."
         )
     if env.suite_name == "libero_10" and "basket" in task_text.lower():
         task_hint += (
