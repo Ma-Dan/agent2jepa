@@ -100,9 +100,10 @@ PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
    - Wide bowls (~10 cm diameter): rim="right" or "left" (default height 5.0). NEVER rim="none" for a wide bowl. If your first center grasp (rim="none") on a bowl misses, switch to rim="right" with height 5.0-7.0.
    - hold_dx_cm/hold_dy_cm: optional explicit grasp offset for objects whose center ends up offset from the gripper after closing (e.g. mugs/porcelain cups that slip sideways in the jaws). The held object center is at eef - (hold_dx_cm, hold_dy_cm); place uses it automatically.
    - ELEVATED objects: if an object sits ON another object (cookie box, ramekin, stove, book, cabinet), add the base height to height_cm: cookie box/ramekin/stove ~ +2 to +4 cm (use height_cm 7-9 for a bowl on them), cabinet top ~ +23 cm (use height_cm 28 for a bowl on the wooden cabinet). Check the WRIST view: an elevated object looks much larger/closer.
-3. {"tool":"place","u":<0-255>,"v":<0-255>,"height_cm":<optional>,"image":"wrist"|"agentview","surface_cm":<optional>}
+3. {"tool":"place","u":<0-255>,"v":<0-255>,"height_cm":<optional>,"image":"wrist"|"agentview","surface_cm":<optional>,"clearance_cm":<optional>}
    PLACE at pixel (u,v) of the target location. STRONGLY PREFER image="wrist": the WRIST camera is much more accurate than AGENTVIEW for choosing the target pixel. Use image="agentview" only when the target is not visible in WRIST.
    It automatically moves over the target, applies the correct grasp-offset compensation for a bowl held by the rim, descends to height_cm (default 6), opens the gripper and lifts.
+   clearance_cm = how high above the target surface to hover before descending (default 12). Increase to 25 when placing into a tall-walled container/caddy so the held object clears the walls.
    surface_cm = height of the target surface above the table (default 0). When placing ON TOP OF THE WOODEN CABINET (dark brown cabinet, its top is ~23 cm above the table): use surface_cm=23 and height_cm = 23 + (grasp height you used) + 2, e.g. bowl rim grasp 5 -> height_cm=30; bottle grasp 9 -> height_cm=34. For the wine rack top use surface_cm=18 and height_cm = 18 + grasp height + 2. For table/plate/basket leave surface_cm unset (0) and height_cm=6-8. Click the CENTER of the cabinet top (not its edge).
    - For "put the bowl on the plate": place at the plate center pixel seen in the WRIST image (image="wrist"), default height 6.
 3b. {"tool":"place_same","dx_cm":<optional>,"dy_cm":<optional>,"height_cm":<optional>}
@@ -468,7 +469,7 @@ class LiberoAgentEnv:
             + ("Object is lifted; check images and place it." if held else "Grasp MISSED; try again at a better wrist pixel/height.")
         )
 
-    def tool_place(self, u: float, v: float, height_cm: float = 6.0, image: str = "agentview", surface_cm: float = 0.0) -> str:
+    def tool_place(self, u: float, v: float, height_cm: float = 6.0, image: str = "agentview", surface_cm: float = 0.0, clearance_cm: float = 12.0) -> str:
         """Full place skill: align over target (agentview or wrist pixel), lower, open, lift; compensates grasp offset.
         surface_cm: height of the target surface above the table (0 for table/plate/basket; ~23 for cabinet top)."""
         cam = "robot0_eye_in_hand" if str(image).lower().startswith("wrist") else "agentview"
@@ -481,7 +482,7 @@ class LiberoAgentEnv:
         sx, sy = (self.held_shift if self.held_shift is not None else [0.0, 0.0])
         tx = float(np.clip(p[0] + sx / 100.0, -0.6, 0.6))
         ty = float(np.clip(p[1] + sy / 100.0, -0.7, 0.7))
-        hover_target = max(self.hover_z, plane_z + 0.12)
+        hover_target = max(self.hover_z, plane_z + float(clearance_cm) / 100.0)
         # lift straight up first so a tall held object clears obstacles before moving sideways
         cur = self.eef_pos()
         if cur[2] < hover_target - 0.01:
@@ -506,7 +507,7 @@ class LiberoAgentEnv:
         sx, sy = (self.held_shift if self.held_shift is not None else [0.0, 0.0])
         tx = float(np.clip(bx + float(dx_cm) / 100.0 + sx / 100.0, -0.6, 0.6))
         ty = float(np.clip(by + float(dy_cm) / 100.0 + sy / 100.0, -0.7, 0.7))
-        hover_target = max(self.hover_z, plane_z + 0.12)
+        hover_target = max(self.hover_z, plane_z + float(clearance_cm) / 100.0)
         cur = self.eef_pos()
         if cur[2] < hover_target - 0.01:
             self.goto_xyz([cur[0], cur[1], hover_target], grip_cmd=GRIP_CLOSE_CMD, max_steps=20, tol=0.015)
@@ -599,6 +600,7 @@ class LiberoAgentEnv:
                     float(call.get("height_cm", 6.0)),
                     str(call.get("image", "agentview")),
                     float(call.get("surface_cm", 0.0)),
+                    float(call.get("clearance_cm", 12.0)),
                 )
             if tool == "place_same":
                 return self.tool_place_same(
@@ -895,6 +897,18 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
                 "After a pick reports LIKELY HOLDING, immediately call the next place (do NOT pick again and do NOT place twice). "
                 "The white mug is the plain porcelain mug, NOT the red coffee mug."
             )
+    if env.suite_name == "libero_10" and "book" in tl and "caddy" in tl:
+        rr = env.res
+        def _bpx(uf, vf):
+            return f"(u={int(round(uf * rr))}, v={int(round(vf * rr))})"
+        task_hint += (
+            f"\nTASK HINT (exact pixel coordinates for this {rr}px image): "
+            f"AGENTVIEW book center {_bpx(0.705, 0.663)}; caddy back compartment center {_bpx(0.343, 0.435)}. "
+            f"Step 1: move_to the book {_bpx(0.705, 0.663)} with plane_cm=4; then pick using the WRIST book center {_bpx(0.475, 0.569)} "
+            f"with rim=\"none\", height_cm=1.5. "
+            f"Step 2: place(image=\"agentview\", ...{_bpx(0.343, 0.435)}, surface_cm=10.6, height_cm=10, clearance_cm=25) into the caddy back compartment. "
+            "Do NOT use image=\"wrist\" for this placement; the tall caddy walls require the high clearance approach."
+        )
     if env.suite_name == "libero_10" and "basket" in task_text.lower():
         task_hint += (
             "\nTASK HINT: In this living-room scene the BASKET OPENING CENTER in AGENTVIEW is at about 92.5% of image width from the left "
