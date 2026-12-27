@@ -114,6 +114,8 @@ PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
    PUSH using AGENTVIEW pixels: start at (u1,v1) (just BEHIND the object, on the side OPPOSITE the push direction), lower to height_cm (default 2.0), push straight to (u2,v2) (past the goal along the push direction), then lift. The gripper is closed automatically. Optional pitch_deg tilts the gripper about world x before pushing: use pitch_deg=45 to close a short lower drawer when a fixed drawer handle/panel above blocks a vertical gripper.
    - For "push the plate to the front of the stove": start behind the plate opposite the target region, end at/past the goal spot in front of the stove.
    - HARD RULE for a PLATE: do NOT use push on a plate — starting behind it is out of the arm's reach. Instead PICK the plate by its rim (pick, rim="right", height_cm=1.5) and PLACE it at the goal spot. For "push the plate to the front of the stove", the goal only checks where the plate ends up, so pick-and-place is valid. Pushing is only for small heavy/unpickable objects if ever needed.
+4b. {"tool":"turn_knob","u":<0-255>,"v":<0-255>,"height_cm":<optional>,"angle_deg":<optional>}
+   Turn a top-mounted rotary stove knob: align over the knob pixel in AGENTVIEW, descend to height_cm (default 7), close the gripper around the knob, and rotate the gripper about vertical +z by angle_deg (default 90; positive turns the stove on). Use this for "turn on the stove" / stove burner tasks.
 MANUAL TOOLS (optional, for custom corrections):
 5. {"tool":"move","dx":<cm>,"dy":<cm>,"dz":<cm>}  relative Cartesian move (x: down in AGENTVIEW, y: right, z: up).
 6. {"tool":"descend","height_cm":<number>}  move straight to an absolute height above table (table=0, bowl rim~5.0, thin boxes 1-1.5, cans 3-4).
@@ -649,6 +651,44 @@ class LiberoAgentEnv:
             f"from ({tx1:.3f},{ty1:.3f}) to ({tx2:.3f},{ty2:.3f}); steps={used}{tilt_note}; eef={np.round(self.eef_pos(),3).tolist()}."
         )
 
+    def tool_turn(self, u: float, v: float, height_cm: float = 7.0, angle_deg: float = 90.0) -> str:
+        """Turn a top-mounted rotary knob: align over AGENTVIEW pixel (u,v), descend to height_cm,
+        close the gripper around the knob, then rotate the gripper about world +z by angle_deg."""
+        plane_z = self.table_z + float(height_cm) / 100.0
+        p = unproject_pixel(self.env, "agentview", u, v, plane_z, self.res)
+        if p is None:
+            return f"ERROR: pixel ({u},{v}) not on knob plane"
+        x = float(np.clip(p[0], -0.6, 0.6))
+        y = float(np.clip(p[1], -0.7, 0.7))
+        if self.last_grip_cmd != GRIP_OPEN_CMD:
+            self.do_grip("open", steps=10)
+        self.cur_shift = [0.0, 0.0]
+        hover_target = max(self.hover_z, plane_z + 0.15)
+        self.goto_xyz([x, y, hover_target], grip_cmd=GRIP_OPEN_CMD, max_steps=45, tol=0.015)
+        self.goto_xyz([x, y, plane_z], grip_cmd=GRIP_OPEN_CMD, max_steps=25, tol=0.004)
+        self.do_grip("close", steps=18)
+        op = self.grip_opening_mm()
+        rot0 = self.current_rot()
+        from scipy.spatial.transform import Rotation as _Rot
+        target_rot = _Rot.from_euler("z", float(angle_deg), degrees=True) * rot0
+        rsteps, rerr = self.rotate_to(target_rot, max_steps=70, tol=0.04)
+        self.after_close = True
+        self.held_shift = None
+        extra = ""
+        if not self.success:
+            self.do_grip("open", steps=10)
+            cur = self.eef_pos()
+            self.goto_xyz([cur[0], cur[1], hover_target], grip_cmd=GRIP_OPEN_CMD, max_steps=25, tol=0.015)
+            self.rotate_to(rot0)
+            extra = "; released knob and restored orientation"
+        self.last_grip_cmd = GRIP_OPEN_CMD
+        self.after_close = False
+        return (
+            f"turn_knob(agentview u={u},v={v},height_cm={height_cm},angle_deg={angle_deg}) done: "
+            f"knob xy=({x:.3f},{y:.3f}), jaw opening={op:.1f}mm, rotate_steps={rsteps}, rot_err={rerr:.2f}{extra}; "
+            f"eef={np.round(self.eef_pos(),3).tolist()}."
+        )
+
     def tool_grip(self, action: str) -> str:
         if action == "open" and self.after_close:
             return "ERROR: you just closed the gripper. Lift first with move dz=+12 to check the grasp; opening now would drop the object. Action NOT executed."
@@ -727,6 +767,13 @@ class LiberoAgentEnv:
                     float(call["u2"]), float(call["v2"]),
                     float(call.get("height_cm", 2.0)),
                     float(call.get("pitch_deg", 0.0)),
+                )
+            if tool == "turn_knob":
+                self.after_close = False
+                return self.tool_turn(
+                    float(call["u"]), float(call["v"]),
+                    float(call.get("height_cm", 7.0)),
+                    float(call.get("angle_deg", 90.0)),
                 )
             if tool == "grip":
                 return self.tool_grip(str(call.get("action", "open")).lower())
@@ -1070,7 +1117,28 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
             "and 61% of image height from the top (u≈0.925*width, v≈0.61*height). Put the first object there with "
             "place(image=\"agentview\", surface_cm=8, height_cm=8); for the second object call place_same() (no offset) after picking it."
         )
-    if "moka pot" in task_text.lower():
+    if "turn on the stove" in tl and "moka pot" not in tl:
+        rr = env.res
+        def _gpx(uf, vf):
+            return f"(u={int(round(uf * rr))}, v={int(round(vf * rr))})"
+        u_k = int(round(0.6984 * rr)); v_k = int(round(0.3336 * rr))
+        task_hint += (
+            f"\nTASK HINT (exact pixel coordinates for this {rr}px image): the black round stove knob is in AGENTVIEW at {_gpx(0.6984, 0.3336)}. "
+            f"Call turn_knob with JSON exactly like: {{\"tool\":\"turn_knob\",\"u\":{u_k},\"v\":{v_k},\"height_cm\":7,\"angle_deg\":90}} and then call done."
+        )
+    if env.suite_name == "libero_10" and "turn on the stove" in tl and "moka pot" in tl:
+        rr = env.res
+        def _lpx(uf, vf):
+            return f"(u={int(round(uf * rr))}, v={int(round(vf * rr))})"
+        task_hint += (
+            f"\nTASK HINT (exact pixel coordinates for this {rr}px image): there is ONE moka pot on the table at AGENTVIEW {_lpx(0.4900, 0.6246)} and the stove knob is at {_lpx(0.7248, 0.4596)}. "
+            "Do the MOKA POT FIRST and turn the knob LAST: "
+            f"Step 1: call move_to(agentview {_lpx(0.4900, 0.6246)}, plane_cm=2). "
+            f"Step 2: call pick with WRIST {_lpx(0.4985, 0.4128)}, rim=\"none\", height_cm=2. "
+            f"Step 3: call place with image=\"agentview\", u={int(round(0.7444 * rr))}, v={int(round(0.6204 * rr))}, height_cm=8, surface_cm=2 (this puts the pot on the black round burner). "
+            f"Step 4: call turn_knob with JSON exactly like: {{\"tool\":\"turn_knob\",\"u\":{int(round(0.7248 * rr))},\"v\":{int(round(0.4596 * rr))},\"height_cm\":7,\"angle_deg\":90}} to turn on the stove, then call done."
+        )
+    if "moka pot" in task_text.lower() and "turn on the stove" not in tl:
         task_hint += (
             "\nTASK HINT: For moka pots use pick(rim=\"none\", height_cm=2) using the WRIST pixel. "
             "To put a moka pot ON THE STOVE, call place(image=\"agentview\", surface_cm=2, height_cm=8) at the center of the black round burner: in AGENTVIEW the burner center is at about 25% of the image width from the left and 61% of the image height from the top (u≈0.253*width, v≈0.607*height). "

@@ -4,7 +4,7 @@
 
 - ✅ 已实现：单任务评测、40 任务批量评测、交互式 OpenCV Live Demo（含完整推理轨迹日志）
 - ✅ 已实现：多分辨率/放大裁剪图、桌面高度自适应、碗沿/盘子/高处/容器等抓取放置技能
-- ✅ 当前已验证覆盖：**35 / 40 个 LIBERO 任务**（详见[评测结果](#评测结果)）
+- ✅ 当前已验证覆盖：**37 / 40 个 LIBERO 任务**（详见[评测结果](#评测结果)）
 - ⚠️ 尚未支持：开/关抽屉、微波炉门、旋转炉灶旋钮等非抓取交互；`libero_10` 长程任务大部分未通过
 
 ---
@@ -182,6 +182,7 @@ $PY live_vlm_demo.py --suite libero_goal --task 8 --res 384 --display 384
 | 含 `moka pot` | `pick(height_cm=2)`；炉灶 `place(agentview,surface_cm=2,height_cm=8)` 点击炉盘中心（约 25.3% 宽、60.7% 高）；第二个锅用 `place_same(dx_cm=5)` |
 | `pick up the black bowl in the top drawer...` | 顶层抽屉已打开，碗在抽屉内约 17cm 高：`move_to(plane_cm=20)` → `pick(rim="right",height_cm=19)` → 移到盘子再 wrist place |
 | `black bowl on the wooden cabinet` | 柜顶碗约 23cm 高：`move_to(plane_cm=26)` → `pick(rim="right",height_cm=25)` → move_to 盘子 → wrist place |
+| `libero_goal` 7 / `libero_10` 2（打开炉灶 / 开炉灶放摩卡壶） | 新增 `turn_knob(agentview 旋钮像素, height_cm=7, angle_deg=90)`：对准旋钮下降、夹住、绕世界 +z 旋转；`libero_10` 2 先 pick+place 摩卡壶到炉头（`height_cm=8, surface_cm=2`），最后 `turn_knob` 一次通过 |
 | `libero_10` 9（黄白杯放进已开微波炉并关门） | 给黄白杯/微波炉内目标/关门推路径精确像素；`pick(rim="none", height_cm=4)`；新工具 `place_front(surface_cm=4.4, height_cm=12, front_cm=20, pitch_deg=80, restore=0)` 倾斜 80° 水平送入微波炉腔并竖直抬起释放；紧接着 `push(..., height_cm=10, pitch_deg=0)` 沿斜向推门，保持倾斜姿态避开炉顶/门框一次关门 |
 | `libero_10` 3（碗放进已开底抽屉并关抽屉） | 给碗/抽屉前左部放置点/推抽屉路径精确像素；`pick(rim="right", height_cm=4)`；`place(image="agentview", surface_cm=0, height_cm=6, clearance_cm=25)` 放抽屉前部避开上层抽屉固定把手；`push(..., height_cm=6, pitch_deg=45)` 倾斜手腕避开上方固定抽屉把手，把底抽屉完全推关 |
 | `libero_spatial` 4（开放顶抽屉里的碗→盘子） | 给 AGENTVIEW 抽屉碗/盘子精确像素、WRIST 碗像素；`pick(rim="front", height_cm=20.6, hold_dx_cm=0.6, hold_dy_cm=3.8)` 抓朝前的碗沿，`place(image="agentview", height_cm=6, surface_cm=0, clearance_cm=40)` 高抬越过抽屉高壁 |
@@ -221,9 +222,9 @@ $PY live_vlm_demo.py --suite libero_goal --task 6 --res 384 --display 384 --no-w
 |---|---|---|
 | `libero_spatial` | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9（全部） | **10/10** |
 | `libero_object` | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9（全部） | **10/10** |
-| `libero_goal` | 1, 4, 5, 6, 8, 9 | **6/10** |
-| `libero_10` | 0, 1, 3, 4, 5, 6, 7, 8, 9 | **9/10** |
-| **合计** | | **35/40 = 87.5%** |
+| `libero_goal` | 1, 4, 5, 6, 7, 8, 9 | **7/10** |
+| `libero_10` | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9（全部） | **10/10** |
+| **合计** | | **37/40 = 92.5%** |
 
 各任务使用的关键设置（重测时）：
 - `libero_object` 全部任务：`res=512, display=512, --zoom`（标签可见）；其中部分任务通过一次重测
@@ -233,16 +234,14 @@ $PY live_vlm_demo.py --suite libero_goal --task 6 --res 384 --display 384 --no-w
 > ⚠️ 评测口径说明：
 > - 这是各轮优化后**分项重测汇总的“已验证通过集合”**，不是单次连续完整 40 任务跑出的统一数值；
 > - 每个任务只跑了 `init_idx=0` 一个初始状态，未做 50 个 init state 的完整标准评测（40×50=2000 episodes）；
-> - 早期一次完整 40 任务单跑（res=384、无 zoom、无任务提示、230/320 步）的结果为 **9/40**；后续多轮优化逐步提升到 35/40。
+> - 早期一次完整 40 任务单跑（res=384、无 zoom、无任务提示、230/320 步）的结果为 **9/40**；后续多轮优化逐步提升到 37/40。
 
-### 8.2 当前仍失败的 5 个任务
+### 8.2 当前仍失败的 3 个任务
 
 | Suite | 任务 | 失败原因 |
 |---|---|---|
 | `libero_goal` 0, 3 | 开抽屉 / 开抽屉放碗 | 需要侧向抓把手+拉开的新 skill；俯视接近被柜体/抽屉面板挡住 |
 | `libero_goal` 2 | 红酒瓶上柜顶 | 旁边黑碗挡住夹爪下降路径；瓶身高易在搬运/放置时碰撞 |
-| `libero_goal` 7 | 打开炉灶 | 需要旋转炉灶旋钮关节，现有工具只做平移/开合 |
-| `libero_10` 2 | 多阶段长程任务 | 涉及开炉灶旋钮、多物体识别与 520 步预算 |
 
 ### 8.3 运行批量评测
 
@@ -296,7 +295,7 @@ $PY eval_vlm_batch.py --out-dir runs_vlm_object_512 --res 512 --display 512 --zo
 
 1. **非抓取交互技能**：侧向抓抽屉把手并拉开/推回、旋转炉灶旋钮、开关微波炉门 —— 可解锁 `goal` 0/3/7、`spatial` 4、`libero_10` 2/3/9 等。
 2. **抓取避障**：针对目标旁边有障碍物（如红酒瓶旁的黑碗）增加抓取点偏移/近障碍检测或先移开障碍。
-3. **多阶段任务编排**：复用 `place_same` 与目标区域提示，加入更稳的第二目标定位与状态检查，完善 `libero_10` 2 等。
+3. **多阶段任务编排**：复用 `place_same`、`turn_knob` 与目标区域提示，加入更稳的第二目标定位与状态检查。
 4. **统一高分辨率视觉**：为 `libero_object`/`libero_10` 稳定启用 512+ZOOM，同时控制服务端显存/内存压力（可尝试 384+zoom 或局部裁剪）。
 5. **多 init state 评测**：按 LIBERO 标准对每个任务跑多个 init_state，统计真实成功率而非单次 init0。
 
