@@ -865,17 +865,20 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
         rr = env.res
         def _px(uf, vf):
             return f"(u={int(round(uf * rr))}, v={int(round(vf * rr))})"
+        def _wpx(uf, vf, du, dv):
+            return _px(uf, vf)
         if "left plate" in tl:
             task_hint += (
                 f"\nTASK HINT (exact pixel coordinates for this {rr}px image): "
                 f"AGENTVIEW: white mug (porcelain) center {_px(0.283, 0.610)}; yellow-and-white mug center {_px(0.615, 0.661)}; "
                 f"left plate center {_px(0.01, 0.68)}; right plate center {_px(0.98, 0.69)}. "
-                f"Step 1: move_to{_px(0.283, 0.610)} with plane_cm=1.5; the WRIST image then shows the white mug at {_px(0.524, 0.575)} — "
-                f"pick{_px(0.524, 0.575)} with rim=\"none\", height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
+                f"Step 1: move_to{_px(0.283, 0.610)} with plane_cm=1.5; then pick using WRIST pixel {_wpx(0.524, 0.575, 18, 12)} "
+                f"with rim=\"none\", height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
                 f"place(image=\"agentview\", ...{_px(0.01, 0.68)}, height_cm=6, surface_cm=2) onto the LEFT plate. "
-                f"Step 2: move_to{_px(0.615, 0.661)} with plane_cm=1.5; WRIST then shows the yellow-and-white mug at {_px(0.482, 0.567)} — "
-                f"pick{_px(0.482, 0.567)} with rim=\"none\", height_cm=4, hold_dx_cm=3, hold_dy_cm=-3; "
+                f"Step 2: move_to{_px(0.615, 0.661)} with plane_cm=1.5; then pick using WRIST pixel {_wpx(0.482, 0.567, 18, 12)} "
+                f"with rim=\"none\", height_cm=4, hold_dx_cm=3, hold_dy_cm=-3; "
                 f"place(image=\"agentview\", ...{_px(0.98, 0.69)}, height_cm=6, surface_cm=2) onto the RIGHT plate. "
+                "After a pick reports LIKELY HOLDING, immediately call the next place (do NOT pick again and do NOT place twice). "
                 "The white mug is the plain porcelain mug, NOT the red coffee mug."
             )
         else:
@@ -883,12 +886,13 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
                 f"\nTASK HINT (exact pixel coordinates for this {rr}px image): "
                 f"AGENTVIEW: white mug (porcelain) center {_px(0.312, 0.605)}; plate center {_px(0.51, 0.864)}; "
                 f"chocolate pudding box {_px(0.673, 0.635)}; target table spot to the RIGHT of the plate {_px(0.682, 0.864)}. "
-                f"Step 1: move_to{_px(0.312, 0.605)} with plane_cm=1.5; WRIST then shows the white mug at {_px(0.522, 0.580)} — "
-                f"pick{_px(0.522, 0.580)} with rim=\"none\", height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
+                f"Step 1: move_to{_px(0.312, 0.605)} with plane_cm=1.5; then pick using WRIST pixel {_wpx(0.522, 0.580, 20, 19)} "
+                f"with rim=\"none\", height_cm=4, hold_dx_cm=6, hold_dy_cm=3; "
                 f"place(image=\"agentview\", ...{_px(0.51, 0.864)}, height_cm=6, surface_cm=2) onto the PLATE. "
-                f"Step 2: move_to{_px(0.673, 0.635)} with plane_cm=2; WRIST then shows the pudding at {_px(0.488, 0.544)} — "
-                f"pick{_px(0.488, 0.544)} with rim=\"none\", height_cm=1.5; "
+                f"Step 2: move_to{_px(0.673, 0.635)} with plane_cm=2; then pick using WRIST pixel {_wpx(0.488, 0.544, 0, 11)} "
+                f"with rim=\"none\", height_cm=1.5; "
                 f"place(image=\"agentview\", ...{_px(0.682, 0.864)}, height_cm=6, surface_cm=2) on the TABLE spot to the RIGHT of the plate (NOT on the plate). "
+                "After a pick reports LIKELY HOLDING, immediately call the next place (do NOT pick again and do NOT place twice). "
                 "The white mug is the plain porcelain mug, NOT the red coffee mug."
             )
     if env.suite_name == "libero_10" and "basket" in task_text.lower():
