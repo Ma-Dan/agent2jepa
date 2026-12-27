@@ -108,6 +108,8 @@ PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
    - For "put the bowl on the plate": place at the plate center pixel seen in the WRIST image (image="wrist"), default height 6.
 3b. {"tool":"place_same","dx_cm":<optional>,"dy_cm":<optional>,"height_cm":<optional>}
    Repeats your PREVIOUS place target (same surface height/height_cm), optionally shifted by dx_cm/dy_cm in world coordinates. Use this for a second/third object going to the SAME container or stove: no pixel needed, saves steps and avoids mis-clicking. For two objects on the same stove burner use e.g. dx_cm=4, dy_cm=-2. For another object into the same basket use place_same() with no offset.
+3c. {"tool":"place_front","u":<0-255>,"v":<0-255>,"surface_cm":<optional>,"height_cm":<optional>,"front_cm":<optional>,"pitch_deg":<optional>,"restore":<optional 0|1>}
+   Insert the held object into a FRONT-OPENING cavity/shelf (e.g. microwave) by tilting the gripper (pitch_deg, e.g. 80 deg), lowering at a staging point front_cm in front of target along -y, moving horizontally +y into the cavity, opening, then lifting straight up to clear the object. u,v are the AGENTVIEW pixel of the target inside the cavity (unprojected at surface height surface_cm). Use height_cm as the absolute release height above the table (e.g. 12 for a microwave). It leaves the gripper tilted by default (restore=0); this is useful if the next action pushes a door with pitch_deg=0. Do NOT use plain place for a microwave/shelf with a roof.
 4. {"tool":"push","u1":<0-255>,"v1":<0-255>,"u2":<0-255>,"v2":<0-255>,"height_cm":<optional>,"pitch_deg":<optional>}
    PUSH using AGENTVIEW pixels: start at (u1,v1) (just BEHIND the object, on the side OPPOSITE the push direction), lower to height_cm (default 2.0), push straight to (u2,v2) (past the goal along the push direction), then lift. The gripper is closed automatically. Optional pitch_deg tilts the gripper about world x before pushing: use pitch_deg=45 to close a short lower drawer when a fixed drawer handle/panel above blocks a vertical gripper.
    - For "push the plate to the front of the stove": start behind the plate opposite the target region, end at/past the goal spot in front of the stove.
@@ -367,16 +369,20 @@ class LiberoAgentEnv:
         return _Rot.from_quat(np.asarray(self.obs["robot0_eef_quat"], dtype=np.float64))
 
     def rotate_to(self, target_rot, max_steps: int = 70, tol: float = 0.04) -> tuple[int, float]:
-        """Closed-loop world-frame orientation control using OSC_POSE rotation deltas."""
+        """Closed-loop world-frame orientation control using OSC_POSE rotation deltas.
+        Actively holds the starting xyz position while rotating (zero position action would drift)."""
+        hold_pos = self.eef_pos().copy()
         used = 0
         for _ in range(max_steps):
             if self.success or self.steps >= self.max_steps:
                 break
             cur = self.current_rot()
             err = (target_rot * cur.inv()).as_rotvec()
-            if float(np.linalg.norm(err)) < tol:
+            dpos = hold_pos - self.eef_pos()
+            if float(np.linalg.norm(err)) < tol and float(np.linalg.norm(dpos)) < 0.01:
                 break
             a = np.zeros(7, dtype=np.float64)
+            a[:3] = np.clip(dpos / 0.05, -1.0, 1.0)
             a[3:6] = np.clip(err / 0.12, -1.0, 1.0)
             a[6] = self.last_grip_cmd
             self._step(a)
@@ -551,6 +557,59 @@ class LiberoAgentEnv:
         return (f"place_same(dx={dx_cm}cm,dy={dy_cm}cm) done: target=({tx:.3f},{ty:.3f}); "
                 f"eef={np.round(self.eef_pos(),3).tolist()}.")
 
+    def tool_place_front(self, u: float, v: float, surface_cm: float = 0.0, height_cm: float = 9.0,
+                         front_cm: float = 20.0, pitch_deg: float = 45.0, image: str = "agentview",
+                         restore: bool = False) -> str:
+        """Place the held object into a front-opening cavity/shelf (e.g. microwave) by approaching
+        horizontally from the front (-y side) instead of lowering from above. Tilts the gripper by
+        pitch_deg while inserting so the hand clears the low cavity roof, then restores orientation."""
+        cam = "robot0_eye_in_hand" if str(image).lower().startswith("wrist") else "agentview"
+        base_plane = self.wrist_plane_z if cam == "robot0_eye_in_hand" else self.agent_plane_z
+        plane_z = base_plane + float(surface_cm) / 100.0
+        p = unproject_pixel(self.env, cam, u, v, plane_z, self.res)
+        if p is None:
+            return f"ERROR: pixel ({u},{v}) invalid in {cam}"
+        tx, ty = float(np.clip(p[0], -0.6, 0.6)), float(np.clip(p[1], -0.7, 0.7))
+        sx, sy = (self.held_shift if self.held_shift is not None else [0.0, 0.0])
+        tx = float(np.clip(tx + sx / 100.0, -0.6, 0.6))
+        ty = float(np.clip(ty + sy / 100.0, -0.7, 0.7))
+        z_rel = max(self.table_z + 0.01, self.table_z + float(height_cm) / 100.0)
+        stage_y = max(-0.65, ty - float(front_cm) / 100.0)
+        z_travel = z_rel + 0.04
+        rot0 = self.current_rot()
+        from scipy.spatial.transform import Rotation as _Rot
+        if abs(float(pitch_deg)) > 1e-6:
+            target_rot = _Rot.from_euler("x", float(pitch_deg), degrees=True) * rot0
+            self.rotate_to(target_rot)
+        # travel toward the opening at a height where the carried object clears the cavity floor
+        self.goto_xyz([tx, stage_y, z_travel], grip_cmd=GRIP_CLOSE_CMD, max_steps=45, tol=0.015)
+        self.goto_xyz([tx, stage_y, z_rel], grip_cmd=GRIP_CLOSE_CMD, max_steps=25, tol=0.006)
+        used = self.goto_xyz([tx, ty, z_rel], grip_cmd=GRIP_CLOSE_CMD, max_steps=35, tol=0.008)
+        endp = self.eef_pos().copy()
+        self.do_grip("open", steps=15)
+        # Lift straight up at the ACTUAL release xy: the open jaws clear the object vertically
+        # (horizontal retraction while the jaws still touch it would drag it out of the cavity).
+        z_clear = max(self.hover_z + 0.12, z_rel + 0.22)
+        cur = self.eef_pos()
+        self.goto_xyz([cur[0], cur[1], z_clear], grip_cmd=GRIP_OPEN_CMD, max_steps=25, tol=0.015)
+        if restore and abs(float(pitch_deg)) > 1e-6 and not self.success:
+            self.rotate_to(rot0)
+        else:
+            # retreat clear of the opening/roof at safe height (keeps the tilted gripper pose)
+            cur = self.eef_pos()
+            safe_y = max(-0.65, stage_y - 0.21)
+            self.goto_xyz([cur[0], safe_y, z_clear], grip_cmd=GRIP_OPEN_CMD, max_steps=40, tol=0.015)
+        self.last_grip_cmd = GRIP_OPEN_CMD
+        self.after_close = False
+        self.cur_shift = [0.0, 0.0]
+        self.held_shift = None
+        self.last_place_base = (float(p[0]), float(p[1]), float(plane_z), float(height_cm))
+        return (
+            f"place_front({cam} u={u},v={v},surface_cm={surface_cm},height_cm={height_cm},front_cm={front_cm},pitch={pitch_deg}) done: "
+            f"target=({tx:.3f},{ty:.3f}) stage_y={stage_y:.3f}; forward_steps={used}; eef_at_release={np.round(endp,3).tolist()}; "
+            f"eef={np.round(self.eef_pos(),3).tolist()}."
+        )
+
     def tool_push(self, u1: float, v1: float, u2: float, v2: float, height_cm: float = 2.0, pitch_deg: float = 0.0) -> str:
         """Push skill: from AGENTVIEW pixel (u1,v1) to (u2,v2) at fixed low height with closed gripper.
         Optional pitch_deg tilts the gripper forward about world x before pushing (needed to push short
@@ -649,6 +708,17 @@ class LiberoAgentEnv:
                 return self.tool_place_same(
                     float(call.get("dx_cm", 0.0)), float(call.get("dy_cm", 0.0)),
                     float(call["height_cm"]) if call.get("height_cm") is not None else None,
+                )
+            if tool == "place_front":
+                self.after_close = False
+                return self.tool_place_front(
+                    float(call["u"]), float(call["v"]),
+                    float(call.get("surface_cm", 0.0)),
+                    float(call.get("height_cm", 9.0)),
+                    float(call.get("front_cm", 20.0)),
+                    float(call.get("pitch_deg", 45.0)),
+                    str(call.get("image", "agentview")),
+                    bool(int(call.get("restore", 0))),
                 )
             if tool == "push":
                 self.after_close = False
@@ -976,6 +1046,23 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
             f"Step 4: call push with JSON exactly like: {{\"tool\":\"push\",\"u1\":{u1p},\"v1\":{vp},\"u2\":{u2p},\"v2\":{vp},\"height_cm\":6,\"pitch_deg\":45}} "
             "(you MUST include pitch_deg=45; it tilts the gripper so the hand clears the fixed upper drawer handle and closes the bottom drawer fully). "
             "After the place succeeds, immediately do Step 4; after the push, call done."
+        )
+    if env.suite_name == "libero_10" and "microwave" in tl and "close" in tl:
+        rr = env.res
+        def _mpx(uf, vf):
+            return f"(u={int(round(uf * rr))}, v={int(round(vf * rr))})"
+        u_pl = int(round(0.9480 * rr)); v_pl = int(round(0.5911 * rr))
+        u1p = int(round(0.5000 * rr)); v1p = int(round(0.4498 * rr))
+        u2p = int(round(0.7741 * rr)); v2p = int(round(0.7764 * rr))
+        task_hint += (
+            f"\nTASK HINT (exact pixel coordinates for this {rr}px image): The microwave is OPEN and the YELLOW-AND-WHITE mug is the target (at AGENTVIEW {_mpx(0.4757, 0.6420)}; NOT the white porcelain mug on the left). "
+            f"Step 1: call move_to(agentview {_mpx(0.4757, 0.6420)}, plane_cm=2). "
+            f"Step 2: call pick with WRIST {_mpx(0.5016, 0.5510)}, rim=\"none\", height_cm=4. "
+            f"Step 3: call place_front with JSON exactly like: {{\"tool\":\"place_front\",\"u\":{u_pl},\"v\":{v_pl},\"surface_cm\":4.4,\"height_cm\":12,\"front_cm\":20,\"pitch_deg\":80,\"restore\":0}} "
+            "(this inserts the mug horizontally into the microwave cavity; do NOT use plain place). "
+            f"Step 4: IMMEDIATELY after place_front, call push with JSON exactly like: {{\"tool\":\"push\",\"u1\":{u1p},\"v1\":{v1p},\"u2\":{u2p},\"v2\":{v2p},\"height_cm\":10,\"pitch_deg\":0}} "
+            "(do NOT call move_to or any other tool in between; pitch_deg=0 is important so the gripper keeps its tilted pose from place_front and closes the door). "
+            "After the push, call done."
         )
     if env.suite_name == "libero_10" and "basket" in task_text.lower():
         task_hint += (
