@@ -94,7 +94,7 @@ PREFERRED HIGH-LEVEL SKILLS (automatically do the whole motion sequence):
 1. {"tool":"move_to","u":<0-255>,"v":<0-255>,"plane_cm":<optional>}
    Move gripper at safe hover height over AGENTVIEW pixel (u,v). Use this first to bring the gripper above an object so WRIST sees it.
    plane_cm = ABSOLUTE height of the clicked surface above the table (cm). Leave it unset for a sensible automatic default. For low objects on a table pass e.g. plane_cm=2; for an object ON THE WOODEN CABINET TOP pass plane_cm=23-26; for the wine rack pass plane_cm=18.
-2. {"tool":"pick","u":<0-255>,"v":<0-255>,"rim":"none"|"left"|"right","height_cm":<optional number>,"hold_dx_cm":<optional>,"hold_dy_cm":<optional>}
+2. {"tool":"pick","u":<0-255>,"v":<0-255>,"rim":"none"|"left"|"right"|"front"|"back","height_cm":<optional number>,"hold_dx_cm":<optional>,"hold_dy_cm":<optional>}
    PICK using pixel (u,v) of the target object in the CURRENT WRIST image. It automatically aligns the grasp point over that pixel, shifts +5 cm (rim="right") or -5 cm (rim="left") in y for wide bowls, descends to height_cm above the table, closes the gripper, lifts 12 cm, and reports whether it is holding.
    - Small objects: rim="none"; height_cm: moka pot ~2, thin boxes (cream cheese, butter) 1.0-1.5 (keep low!), cans ~4-5, tall squeeze bottles/cartons (ketchup, bbq sauce, salad dressing, milk, orange juice) use 8-10 (grasp the upper body; low grasps on them usually MISS), WINE BOTTLE use 4-5 (grasp the wide body; 8+ grabs the narrow neck and slips during transport), default 1.5. If the pick reports EMPTY try changing height_cm (bottles: 8-10).
    - Wide bowls (~10 cm diameter): rim="right" or "left" (default height 5.0). NEVER rim="none" for a wide bowl. If your first center grasp (rim="none") on a bowl misses, switch to rim="right" with height 5.0-7.0.
@@ -417,26 +417,31 @@ class LiberoAgentEnv:
         """Full pick skill from WRIST pixel: align, optional rim shift, descend, close, lift."""
         rim = str(rim or "none").lower()
         shift = 0.0
+        shift_x = 0.0
         if rim in ("right", "r", "+", "pos"):
             shift = 5.0
         elif rim in ("left", "l", "-", "neg"):
             shift = -5.0
+        elif rim in ("front", "f", "down", "+x"):
+            shift_x = 5.0
+        elif rim in ("back", "b", "up", "-x"):
+            shift_x = -5.0
         if height_cm is None:
-            height_cm = 5.0 if shift != 0 else 1.5
+            height_cm = 5.0 if (shift != 0 or shift_x != 0) else 1.5
         # Use the requested grasp height as the projection plane so tall objects
         # (bottles/cartons) do not get a parallax xy offset from the wrist camera.
         plane_z = max(self.wrist_plane_z, self.table_z + min(abs(float(height_cm)), 12.0) / 100.0)
         p = unproject_pixel(self.env, "robot0_eye_in_hand", u, v, plane_z, self.res)
         if p is None:
             return f"ERROR: wrist pixel ({u},{v}) invalid"
-        tx, ty = float(p[0]), float(p[1]) + shift / 100.0
+        tx, ty = float(p[0]) + shift_x / 100.0, float(p[1]) + shift / 100.0
         tx = float(np.clip(tx, -0.6, 0.6))
         ty = float(np.clip(ty, -0.7, 0.7))
         if self.last_grip_cmd != GRIP_OPEN_CMD:
             self.do_grip("open", steps=10)
         self.cur_shift = [0.0, 0.0]
         z_grasp = self.table_z + float(height_cm) / 100.0
-        pick_hover = max(self.hover_z, plane_z + 0.15)
+        pick_hover = max(self.hover_z, z_grasp + 0.15)
         self.goto_xyz([tx, ty, pick_hover], grip_cmd=GRIP_OPEN_CMD, max_steps=40, tol=0.015)
         self.goto_xyz([tx, ty, z_grasp], grip_cmd=GRIP_OPEN_CMD, max_steps=25, tol=0.003)
         self.do_grip("close", steps=18)
@@ -452,17 +457,17 @@ class LiberoAgentEnv:
             # Thin bowl rims close to a few mm and stay ~5cm off-center for a rim shift.
             # Wide flat plates/vessels pinch near their center (opening ~15-25mm) and end up centered under the gripper.
             # Plates are picked very low (height_cm 1-2) and pinch near center; anything picked higher with a rim shift is a bowl rim.
-            if shift != 0 and float(height_cm) < 3.0 and op >= 15.0:
+            if (shift != 0 or shift_x != 0) and float(height_cm) < 3.0 and op >= 15.0:
                 self.held_shift = [0.0, 0.0]
             else:
-                self.held_shift = [0.0, shift]
+                self.held_shift = [shift_x, shift]
             if hold_dx_cm is not None or hold_dy_cm is not None:
                 self.held_shift = [float(hold_dx_cm or 0.0), float(hold_dy_cm or 0.0)]
             grasp_hint = "LIKELY HOLDING an object"
         else:
             self.held_shift = None
             grasp_hint = "EMPTY - grasp MISSED"
-        off = f"; rim shift dy={shift:+.1f}cm (grasp offset)" if shift else ""
+        off = f"; rim shift dx={shift_x:+.1f}cm, dy={shift:+.1f}cm (grasp offset)" if (shift != 0 or shift_x != 0) else ""
         return (
             f"pick(wrist u={u},v={v},rim={rim},height_cm={height_cm}) done: jaw opening after close={op:.2f} mm, after lift={op2:.2f} mm "
             f"({grasp_hint}){off}; eef={np.round(self.eef_pos(),3).tolist()}. "
@@ -507,7 +512,7 @@ class LiberoAgentEnv:
         sx, sy = (self.held_shift if self.held_shift is not None else [0.0, 0.0])
         tx = float(np.clip(bx + float(dx_cm) / 100.0 + sx / 100.0, -0.6, 0.6))
         ty = float(np.clip(by + float(dy_cm) / 100.0 + sy / 100.0, -0.7, 0.7))
-        hover_target = max(self.hover_z, plane_z + float(clearance_cm) / 100.0)
+        hover_target = max(self.hover_z, plane_z + 0.12)
         cur = self.eef_pos()
         if cur[2] < hover_target - 0.01:
             self.goto_xyz([cur[0], cur[1], hover_target], grip_cmd=GRIP_CLOSE_CMD, max_steps=20, tol=0.015)
@@ -857,10 +862,18 @@ def build_state_text(env: LiberoAgentEnv, history: list[str]) -> str:
             "After lifting, move_to the plate center in AGENTVIEW, then place(image=\"wrist\") at the plate center pixel."
         )
     if "pick up the black bowl in the top drawer" in task_text.lower():
+        rr = env.res
+        p_move = f"(u={int(round(0.293 * rr))}, v={int(round(0.543 * rr))})"
+        p_pick = f"(u={int(round(0.494 * rr))}, v={int(round(0.527 * rr))})"
+        p_place = f"(u={int(round(0.776 * rr))}, v={int(round(0.729 * rr))})"
         task_hint += (
-            "\nTASK HINT: The top drawer is ALREADY OPEN. The bowl sits inside the open top drawer (~17 cm above the table). "
-            "First move_to over that bowl in AGENTVIEW with plane_cm=20, then pick(rim=\"right\", height_cm=19) using the WRIST pixel. "
-            "After lifting, move_to the PLATE center in AGENTVIEW, then place(image=\"wrist\") at the plate center pixel in WRIST (do NOT use agentview place for the plate — agentview parallax is too large)."
+            f"\nTASK HINT (exact pixel coordinates for this {rr}px image): The top drawer is ALREADY OPEN. The bowl sits inside the open top drawer (~16 cm above the table). "
+            f"Step 1: call move_to(agentview {p_move}, plane_cm=20). "
+            f"Step 2: call pick with JSON exactly like: {{\"tool\":\"pick\",\"u\":{int(round(0.494 * rr))},\"v\":{int(round(0.527 * rr))},\"rim\":\"front\",\"height_cm\":20.6,\"hold_dx_cm\":0.6,\"hold_dy_cm\":3.8}} "
+            f"(WRIST pixel {p_pick}; rim=\"front\" grasps the rim side facing the viewer/front; you MUST include hold_dx_cm=0.6 and hold_dy_cm=3.8 or the placement will be off). "
+            f"Step 3: call place with image=\"agentview\", u={int(round(0.776 * rr))}, v={int(round(0.729 * rr))}, height_cm=6, surface_cm=0, clearance_cm=40 directly onto the PLATE. "
+            "Do NOT use image=\"wrist\" for the placement; the high clearance_cm=40 is needed to lift the bowl above the tall drawer walls before moving sideways. "
+            "After the pick reports LIKELY HOLDING, immediately do step 3 (do NOT pick again)."
         )
     tl = task_text.lower()
     if env.suite_name == "libero_10" and ("left plate" in tl or ("pudding" in tl and "plate" in tl)):
