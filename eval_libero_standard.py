@@ -131,6 +131,27 @@ def run_one(job: dict, out_root: Path, max_turns: int, max_tokens: int,
             "reason": f"subprocess timeout after {subproc_timeout}s",
         }, ensure_ascii=False, indent=2))
     ep = episode_status(d)
+    if ep is not None:
+        errs = [str(l.get("error", "")) for l in ep.get("log", []) if l.get("error")]
+        api_err = next((e for e in errs if ("Connection" in e or "RemoteDisconnected" in e or "timed out" in e or "HTTPConnectionPool" in e)), None)
+        if api_err:
+            # Invalid episode caused by transport/service outage: remove episode.json so it
+            # will be retried on resume, and signal the driver to stop submitting new work.
+            (d / "api_error.json").write_text(json.dumps({
+                "suite": suite, "task_id": tid, "init_idx": init_idx,
+                "error": api_err, "wall_s": round(time.time() - t0, 1),
+            }, ensure_ascii=False, indent=2))
+            try:
+                (d / "episode.json").unlink()
+            except FileNotFoundError:
+                pass
+            return {
+                "suite": suite, "task_id": tid, "init_idx": init_idx,
+                "success": False, "steps": ep.get("steps"), "turns": ep.get("turns"),
+                "wall_s": ep.get("wall_s"), "error": api_err,
+                "_api_error": True, "_status": "api_error", "_rc": rc,
+                "_ep_dir": str(d),
+            }
     if ep is None:
         ep = {
             "suite": suite, "task_id": tid, "init_idx": init_idx,
@@ -289,10 +310,12 @@ def main() -> int:
     lock = threading.Lock()
     done_pending = 0
     succ_pending = 0
+    api_abort = False
     t_all = time.time()
     if pending:
-        with ThreadPoolExecutor(max_workers=args.workers) as ex:
-            futs = {ex.submit(run_one, job, out_root, args.max_turns, args.max_tokens, args.timeout, args.subproc_timeout): job for job in pending}
+        ex = ThreadPoolExecutor(max_workers=args.workers)
+        futs = {ex.submit(run_one, job, out_root, args.max_turns, args.max_tokens, args.timeout, args.subproc_timeout): job for job in pending}
+        try:
             for fut in as_completed(futs):
                 job = futs[fut]
                 try:
@@ -300,6 +323,15 @@ def main() -> int:
                 except Exception as e:  # noqa: BLE001
                     ep = {"success": False, "steps": None, "turns": None, "wall_s": None,
                           "error": f"driver exception: {type(e).__name__}: {e}"}
+                if ep.get("_api_error"):
+                    api_abort = True
+                    print(
+                        f"!! API ERROR at {job['suite']} t{job['tid']} init{job['init_idx']}: {ep.get('error')} "
+                        f"-- ABORTING remaining queued episodes (resume after fixing endpoint)", flush=True,
+                    )
+                    for f in futs:
+                        f.cancel()
+                    break
                 done_pending += 1
                 if ep.get("success"):
                     succ_pending += 1
@@ -325,6 +357,8 @@ def main() -> int:
                             "done": s["done"], "success": s["success"],
                             "rate_done": s["success_rate_done"],
                         }) + "\n")
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)
     summary = build_summary(out_root, all_jobs, inits)
     write_summary(out_root, summary)
     print(f"\nFINAL: {summary['success']}/{summary['done']} = {summary['success_rate_done']}% "
@@ -332,6 +366,9 @@ def main() -> int:
     for suite in SUITES:
         x = summary["per_suite"][suite]
         print(f"  {suite}: {x['success']}/{x['done']} = {x['rate']}%", flush=True)
+    if api_abort:
+        print("ABORTED due to API connection error; completed valid episodes are saved.", flush=True)
+        return 2
     return 0
 
 
