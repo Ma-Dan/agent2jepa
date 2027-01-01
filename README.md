@@ -269,10 +269,10 @@ $PY eval_libero_standard.py --out-dir runs_standard_40x50 --init-count 50 --summ
 
 | Suite | 成功 / 50×10 | 成功率 |
 |---|---|---|
-| libero_spatial | 262/50 | 524.0% |
-| libero_object | 330/50 | 660.0% |
-| libero_goal | 361/50 | 722.0% |
-| libero_10 | 220/50 | 440.0% |
+| libero_spatial | 262/500 | 52.4% |
+| libero_object | 330/500 | 66.0% |
+| libero_goal | 361/500 | 72.2% |
+| libero_10 | 220/500 | 44.0% |
 
 #### 8.3.2 逐任务结果（每任务 50 个 init states，无重试，max_turns=10）
 
