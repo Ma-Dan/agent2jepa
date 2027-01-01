@@ -386,3 +386,49 @@ $PY eval_vlm_batch.py --out-dir runs_vlm_object_512 --res 512 --display 512 --zo
 ---
 
 *Last updated: 2026-12-27*
+
+
+---
+
+## 12. 训练数据准备（供 open_solved_jepa 蒸馏训练）
+
+### 数据来源
+- 轨迹来自本仓库 VLM agent（`qwen4-35b-a3b`）在 LIBERO 40 任务 × 50 init states 完整评测（`runs_standard_40x50`）中**成功完成**的 episode；
+- 通过**确定性回放**（`replay_trajectories.py`，不依赖 VLM/API）记录每一步真实的 7D OSC_POSE 动作；
+- 再在 **128×128** 环境离线重放渲染（`render_libero_hdf5.py`），导出 open_solved_jepa 可直接加载的 LIBERO HDF5 演示格式。
+
+### 采集流程
+```bash
+# 1) 成功 episode -> 回放记录每步动作
+python replay_trajectories.py --src-dir runs_standard_40x50 --out-dir runs_corpus_actions
+
+# 2) 动作轨迹 -> 128×128 HDF5 演示数据
+python render_libero_hdf5.py --src-dir runs_corpus_actions     --out-dir /path/to/open_solved_jepa/data/libero
+
+# 3) GPU 训练（open_solved_jepa 仓库内）
+python src/train.py --modes platonic_intact --train-demos 20 --val-demos 4     --steps 2000 --batch-size 128
+python src/collect_side_head_data.py --tasks all --n-init 8 --max-steps 140 --device cuda
+python src/train_object_side_head.py --data-dir runs/side_head_data --output runs/side_head.pt     --device cuda --epochs 40 --batch-size 64 --lr 3e-4 --val-episodes 2 --num-slots 12
+```
+
+### HDF5 格式（与 `open_solved_jepa/src/dataset.py` 兼容）
+每个任务一个 `data/libero/<suite>/<task_name>_demo.hdf5`：
+- `data/demo_k/obs/agentview_rgb`、`eye_in_hand_rgb`（128×128 uint8）
+- `obs/ee_pos`、`obs/gripper_states`、`obs/joint_states`（12-D proprio 拆成官方三组）
+- `actions`（[L,7] OSC_POSE delta）、`states`（初始 MuJoCo state，`states[0]` 供闭环节评测初始化）
+- `data.attrs.problem_info.language_instruction`
+
+### 统计（2027-01）
+- 40 个 HDF5 文件、**1173 条成功演示轨迹**
+- 27 个任务达到 ≥24 条（20 train + 4 val）；13 个任务不足（如 `libero_10` 4 仅 1 条），详见 `data/libero/corpus_summary.json`
+- 旁路 side-head 数据：40 tasks × 8 init × 140 步 = **41,980 帧**（`runs/side_head_data/`，2.0GB）
+- 主干 `platonic_intact` 重训后：`val_tangent_cos=0.774`、`val_cka=0.775`、`action_mae=0.038`；side-head：`pos_MAE=0.49cm`、`vel_active_cos=0.858`、`presence_acc=0.953`
+
+### ModelScope 数据集
+https://modelscope.cn/datasets/CandyMa/agent2jepa-Qwen4-35B-A3B
+
+数据集内包含 `README.md`（数据来源与 GitHub 链接说明）、`libero_hdf5/`（40 个 HDF5 + `corpus_summary.json`）、`replay_actions/`（可复现回放的逐步动作）。注意：数据为**自动蒸馏**轨迹，非官方人类演示，与官方 20-shot 评测口径不同。
+
+---
+
+*Last updated: 2027-01-01*
