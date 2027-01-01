@@ -317,10 +317,13 @@ class LiberoAgentEnv:
         self.cur_shift = [0.0, 0.0]
         self.held_shift = None
         self.home_eef = np.asarray(obs["robot0_eef_pos"], dtype=np.float64).copy()
+        self.action_log: list[np.ndarray] | None = None  # set to [] to record every low-level action
 
     def _step(self, action: np.ndarray):
         if self.success:
             return
+        if self.action_log is not None:
+            self.action_log.append(np.asarray(action, dtype=np.float32).copy())
         self._reset_done(self.env)
         self.obs, _, _, _ = self.env.step(action)
         self._reset_done(self.env)
