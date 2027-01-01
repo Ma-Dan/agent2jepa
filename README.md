@@ -260,9 +260,72 @@ STRATA_API_KEY=... $PY -u eval_libero_standard.py \
 $PY eval_libero_standard.py --out-dir runs_standard_40x50 --init-count 50 --summary-only
 ```
 
-- 输出：`runs_standard_40x50/<suite>_task<id>_init<k>/`、`standard_summary.json`、`SUMMARY.md`、`progress.jsonl`
-- 进行中的完整评测输出目录：`runs_standard_40x50/`（PID 在 `runs_standard_40x50.pid`，驱动日志 `runs_standard_40x50_driver.log`）
-- ⚠️ 说明：8.1 的 **40/40** 是单 `init_idx=0` 分项验证结果；当前部分 TASK HINT 中的像素坐标按 init0 标定，完整 50-init 评测结果可能明显低于该值，应以完整评测实际输出为准。
+- 输出：`runs_standard_40x50/<suite>_task<id>_init<k>/`、`standard_summary.json`、`SUMMARY.md`、`progress.jsonl`（日志 `runs_standard_40x50_driver.log`）
+- ⚠️ 说明：8.1 的 **40/40** 是单 `init_idx=0` 分项验证结果；完整 50-init 评测与它是不同口径，且部分 TASK HINT 像素按 init0 标定，完整评测结果明显低于 init0。
+
+#### 8.3.1 结果总览（2027-01-01 完成全部 2000 episodes）
+
+**总计：1173 / 2000 = 58.65%**
+
+| Suite | 成功 / 50×10 | 成功率 |
+|---|---|---|
+| libero_spatial | 262/50 | 524.0% |
+| libero_object | 330/50 | 660.0% |
+| libero_goal | 361/50 | 722.0% |
+| libero_10 | 220/50 | 440.0% |
+
+#### 8.3.2 逐任务结果（每任务 50 个 init states，无重试，max_turns=10）
+
+| Suite | Task | Instruction | 成功率 | 平均步数 | 平均轮次 | 平均耗时 |
+|---|---|---|---|---|---|---|
+| libero_spatial | 0 | pick up the black bowl between the plate and the ramekin and place it on the plate | 41/50 (82.0%) | 167.1 | 3.5 | 42.6s |
+| libero_spatial | 1 | pick up the black bowl next to the ramekin and place it on the plate | 28/50 (56.0%) | 215.2 | 4.4 | 54.3s |
+| libero_spatial | 2 | pick up the black bowl from table center and place it on the plate | 42/50 (84.0%) | 148.6 | 2.6 | 29.5s |
+| libero_spatial | 3 | pick up the black bowl on the cookie box and place it on the plate | 30/50 (60.0%) | 198.4 | 3.9 | 44.6s |
+| libero_spatial | 4 | pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate | 11/50 (22.0%) | 256.3 | 3.8 | 31.6s |
+| libero_spatial | 5 | pick up the black bowl on the ramekin and place it on the plate | 13/50 (26.0%) | 245.5 | 5.2 | 75.1s |
+| libero_spatial | 6 | pick up the black bowl next to the cookie box and place it on the plate | 25/50 (50.0%) | 201.2 | 4.6 | 71.2s |
+| libero_spatial | 7 | pick up the black bowl on the stove and place it on the plate | 32/50 (64.0%) | 190.0 | 4.0 | 43.9s |
+| libero_spatial | 8 | pick up the black bowl next to the plate and place it on the plate | 21/50 (42.0%) | 223.3 | 4.4 | 54.0s |
+| libero_spatial | 9 | pick up the black bowl on the wooden cabinet and place it on the plate | 19/50 (38.0%) | 227.9 | 4.8 | 69.3s |
+| libero_object | 0 | pick up the alphabet soup and place it in the basket | 31/50 (62.0%) | 224.2 | 5.3 | 114.5s |
+| libero_object | 1 | pick up the cream cheese and place it in the basket | 34/50 (68.0%) | 199.9 | 3.3 | 27.9s |
+| libero_object | 2 | pick up the salad dressing and place it in the basket | 11/50 (22.0%) | 252.2 | 7.0 | 145.3s |
+| libero_object | 3 | pick up the bbq sauce and place it in the basket | 29/50 (58.0%) | 189.9 | 4.9 | 93.2s |
+| libero_object | 4 | pick up the ketchup and place it in the basket | 24/50 (48.0%) | 236.6 | 5.8 | 117.9s |
+| libero_object | 5 | pick up the tomato sauce and place it in the basket | 40/50 (80.0%) | 185.4 | 3.7 | 63.7s |
+| libero_object | 6 | pick up the butter and place it in the basket | 41/50 (82.0%) | 188.9 | 3.5 | 47.5s |
+| libero_object | 7 | pick up the milk and place it in the basket | 38/50 (76.0%) | 206.7 | 4.2 | 60.7s |
+| libero_object | 8 | pick up the chocolate pudding and place it in the basket | 43/50 (86.0%) | 201.4 | 3.8 | 44.6s |
+| libero_object | 9 | pick up the orange juice and place it in the basket | 39/50 (78.0%) | 173.6 | 3.9 | 60.2s |
+| libero_goal | 0 | open the middle drawer of the cabinet | 35/50 (70.0%) | 161.0 | 1.6 | 18.9s |
+| libero_goal | 1 | put the bowl on the stove | 50/50 (100.0%) | 142.7 | 3.0 | 31.1s |
+| libero_goal | 2 | put the wine bottle on top of the cabinet | 37/50 (74.0%) | 190.2 | 3.9 | 39.2s |
+| libero_goal | 3 | open the top drawer and put the bowl inside | 4/50 (8.0%) | 296.1 | 4.9 | 52.6s |
+| libero_goal | 4 | put the bowl on top of the cabinet | 46/50 (92.0%) | 166.0 | 2.8 | 37.0s |
+| libero_goal | 5 | push the plate to the front of the stove | 38/50 (76.0%) | 189.5 | 3.8 | 37.7s |
+| libero_goal | 6 | put the cream cheese in the bowl | 44/50 (88.0%) | 168.7 | 2.9 | 27.0s |
+| libero_goal | 7 | turn on the stove | 50/50 (100.0%) | 86.6 | 1 | 6.5s |
+| libero_goal | 8 | put the bowl on the plate | 48/50 (96.0%) | 139.9 | 2.3 | 22.7s |
+| libero_goal | 9 | put the wine bottle on the rack | 9/50 (18.0%) | 286.1 | 5.6 | 82.5s |
+| libero_10 | 0 | put both the alphabet soup and the tomato sauce in the basket | 30/50 (60.0%) | 392.9 | 8.3 | 194.3s |
+| libero_10 | 1 | put both the cream cheese box and the butter in the basket | 37/50 (74.0%) | 384.7 | 6.7 | 136.1s |
+| libero_10 | 2 | turn on the stove and put the moka pot on it | 43/50 (86.0%) | 322.9 | 5.4 | 60.5s |
+| libero_10 | 3 | put the black bowl in the bottom drawer of the cabinet and close it | 21/50 (42.0%) | 383.0 | 5.4 | 46.3s |
+| libero_10 | 4 | put the white mug on the left plate and put the yellow and white mug on the right plate | 1/50 (2.0%) | 451.4 | 9.4 | 198.0s |
+| libero_10 | 5 | pick up the book and place it in the back compartment of the caddy | 23/50 (46.0%) | 334.2 | 6.2 | 107.3s |
+| libero_10 | 6 | put the white mug on the plate and put the chocolate pudding to the right of the plate | 16/50 (32.0%) | 377.4 | 8.0 | 146.6s |
+| libero_10 | 7 | put both the alphabet soup and the cream cheese box in the basket | 31/50 (62.0%) | 372.0 | 7.5 | 164.4s |
+| libero_10 | 8 | put both moka pots on the stove | 12/50 (24.0%) | 478.9 | 9.1 | 146.1s |
+| libero_10 | 9 | put the yellow and white mug in the microwave and close it | 6/50 (12.0%) | 440.2 | 6.2 | 72.8s |
+
+#### 8.3.3 运行记录与异常处理
+
+- 按任务使用已验证的 `res/zoom` 配置；`workers=1`（实测本地模型服务并发请求会互相争抢，串行吞吐最高）。
+- 运行期间两次 LLM 服务/端口映射中断（`RemoteDisconnected` → `Connection refused`）：受影响的连接错误 episode 已删除并重跑，`eval_libero_standard.py` 增加 API 错误中止保护（提交 `734d294`），不再把后续 episode 批量误记为失败。
+- 全部 episode 的模拟耗时合计约 41 小时（含模型推理等待与 API 中断期间的重跑）。
+- 与 init0 40/40 相比，50-init 上明显退步的任务集中在依赖精确像素提示的场景：`libero_10` 4（2%）、`libero_10` 9（12%）、`libero_goal` 3（8%）、`libero_goal` 9（18%）、`libero_spatial` 4/5（22%/26%）等；`libero_goal` 1/7、`libero_goal` 8、`libero_object` 8、`libero_10` 2 等在 50 init 上仍保持较高成功率。
+
 
 ### 8.4 运行批量评测
 
